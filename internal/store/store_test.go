@@ -187,7 +187,7 @@ func TestDeleteVersusEditIsConflict(t *testing.T) {
 }
 
 func TestUnlockMethods(t *testing.T) {
-	s, _, id := newStore(t)
+	s, k, id := newStore(t)
 	pass, err := age.NewScryptRecipient("correct horse")
 	if err != nil {
 		t.Fatal(err)
@@ -212,15 +212,50 @@ func TestUnlockMethods(t *testing.T) {
 	if err != nil || got != id {
 		t.Fatalf("unwrap: %v", err)
 	}
-	if err := s.RevokeUnlock("passphrase"); err != nil {
+	// Revoking removes the file while another way in remains.
+	s.AddUnlock("backup", data)
+	if err := s.RevokeUnlock(k, "backup"); err != nil {
 		t.Fatal(err)
 	}
 	ms, _ = s.UnlockMethods()
-	if len(ms) != 1 || !ms[0].Revoked || ms[0].Path != "" {
-		t.Fatalf("after revoke: %+v", ms)
+	for _, m := range ms {
+		if m.Label == "backup" && m.Path != "" {
+			t.Fatalf("revoked file kept: %+v", m)
+		}
 	}
-	if err := s.AddUnlock("passphrase", data); err == nil {
+	// The last way in is never removed.
+	if err := s.RevokeUnlock(k, "passphrase"); err != nil {
+		t.Fatal(err)
+	}
+	ms, _ = s.UnlockMethods()
+	for _, m := range ms {
+		if m.Label == "passphrase" && m.Path == "" {
+			t.Fatal("last unlock method removed")
+		}
+	}
+	if err := s.AddUnlock("backup", data); err == nil {
 		t.Fatal("revoked label reused")
+	}
+}
+
+func TestForgedRevocationIgnored(t *testing.T) {
+	s, k, id := newStore(t)
+	pass, _ := age.NewScryptRecipient("x")
+	pass.SetWorkFactor(10)
+	data, _ := WrapIdentity(id, pass)
+	s.AddUnlock("a", data)
+	s.AddUnlock("b", data)
+	// Anyone who can write to a synced folder can drop a marker.
+	os.WriteFile(filepath.Join(s.Dir, "unlock", "a.revoked"), nil, 0o600)
+	pruned, forged, err := s.PruneRevoked(k)
+	if err != nil || len(pruned) != 0 || len(forged) != 1 {
+		t.Fatalf("pruned %v forged %v err %v", pruned, forged, err)
+	}
+	if _, err := os.Stat(filepath.Join(s.Dir, "unlock", "a.age")); err != nil {
+		t.Fatal("a forged marker removed an unlock method")
+	}
+	if _, err := os.Stat(filepath.Join(s.Dir, "unlock", "a.revoked")); !os.IsNotExist(err) {
+		t.Fatal("forged marker kept")
 	}
 }
 

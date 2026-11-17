@@ -3,7 +3,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,11 +30,9 @@ func cmdAdd(d paths.Dirs, args []string) error {
 			return err
 		}
 	} else {
-		b, err := io.ReadAll(io.LimitReader(os.Stdin, 1<<20))
-		if err != nil {
+		if value, err = readStdin(); err != nil {
 			return err
 		}
-		value = strings.TrimRight(string(b), "\r\n")
 	}
 	if value == "" {
 		return errors.New("empty value; nothing stored")
@@ -198,10 +195,12 @@ func importFile(d paths.Dirs, file string, replace, dryRun bool) error {
 	inactive := 0
 	for _, e := range parsed.Entries {
 		status := e.Status
-		if e.Commented && status == "" {
-			status = "INACTIVE"
-		}
 		if e.Commented {
+			// A commented-out variable is not in use, whatever the comment
+			// above its group says.
+			if status != "INACTIVE" && status != "REVOKED" && status != "EXPIRED" {
+				status = "INACTIVE"
+			}
 			inactive++
 		}
 		if e.Value == "" {

@@ -53,6 +53,7 @@ type message struct {
 	Get      []string `json:"get,omitempty"`
 	Init     bool     `json:"init,omitempty"`
 	Rejected []string `json:"rejected,omitempty"`
+	Repaired []string `json:"repaired,omitempty"`
 	Error    string   `json:"error,omitempty"`
 }
 
@@ -75,7 +76,7 @@ func sum(b []byte) string {
 }
 
 // Inventory lists the store files in dir with their hashes. A directory without
-// a store has an empty inventory.
+// a store has an empty inventory. Files too large to be store files are left out.
 func Inventory(dir string) ([]File, error) {
 	var out []File
 	if !store.Exists(dir) {
@@ -96,15 +97,27 @@ func Inventory(dir string) ([]File, error) {
 		if !ValidPath(rel) {
 			return nil
 		}
-		data, err := os.ReadFile(path)
+		data, err := readFile(path)
 		if err != nil {
-			return err
+			return nil
 		}
 		out = append(out, File{Path: rel, Sum: sum(data)})
 		return nil
 	})
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	return out, err
+}
+
+// readFile reads a store file, refusing anything that is not a small regular file.
+func readFile(path string) ([]byte, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() || fi.Size() > store.MaxFileSize {
+		return nil, errors.New("not a store file")
+	}
+	return os.ReadFile(path)
 }
 
 func resolveDir(dir string) string {
@@ -122,69 +135,79 @@ func storeID(dir string) string {
 	return st.Meta.ID
 }
 
-// accept checks an incoming file before it is written.
-func accept(dir string, f File) error {
+// wellFormed reports whether data is a plausible file for path. Without the
+// store key nothing more can be checked.
+func wellFormed(path string, data []byte) bool {
+	switch {
+	case strings.HasPrefix(path, "keys/"):
+		_, err := store.ParseVersion(path, data)
+		return err == nil
+	case strings.HasSuffix(path, ".age"):
+		return strings.HasPrefix(string(data), "-----BEGIN AGE ENCRYPTED FILE-----")
+	}
+	return true
+}
+
+// accept checks an incoming file before it is written. replace is set when a
+// damaged local copy should give way to the incoming one.
+func accept(dir string, f File) (replace bool, err error) {
 	if !ValidPath(f.Path) {
-		return errors.New("not a store path")
+		return false, errors.New("not a store path")
+	}
+	if len(f.Data) > store.MaxFileSize {
+		return false, errors.New("too large for a store file")
 	}
 	if sum(f.Data) != f.Sum {
-		return errors.New("damaged in transit")
+		return false, errors.New("damaged in transit")
 	}
-	switch {
-	case strings.HasPrefix(f.Path, "keys/"):
-		if _, err := store.ParseVersion(f.Path, f.Data); err != nil {
-			return err
-		}
-	case strings.HasSuffix(f.Path, ".age"):
-		if !strings.HasPrefix(string(f.Data), "-----BEGIN AGE ENCRYPTED FILE-----") {
-			return errors.New("not an armored age file")
-		}
-	case f.Path == "sec.json":
+	if !wellFormed(f.Path, f.Data) {
+		return false, errors.New("not a valid store file")
+	}
+	if f.Path == "sec.json" {
 		if store.Exists(dir) {
-			return errors.New("this side already has a store")
+			return false, errors.New("this side already has a store")
 		}
 		var m store.Meta
 		if err := json.Unmarshal(f.Data, &m); err != nil || m.ID == "" {
-			return errors.New("not a store description")
+			return false, errors.New("not a store description")
 		}
 	}
 	existing, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(f.Path)))
-	if err == nil {
-		if sum(existing) == f.Sum {
-			return nil
-		}
-		return errors.New("a different file with this name exists here; store files never change, so one copy is damaged")
+	if err != nil {
+		return false, nil
 	}
-	return nil
+	if sum(existing) == f.Sum {
+		return false, nil
+	}
+	if !wellFormed(f.Path, existing) {
+		return true, nil
+	}
+	return false, errors.New("a different file with this name exists here; store files never change, so one copy is damaged")
 }
 
 // write stores incoming files, sec.json last so a half-received clone is not
-// mistaken for a store. It returns the paths it refused, with reasons.
-func write(dir string, files []File) (rejected []string, err error) {
+// mistaken for a store. It returns the paths it refused (with reasons) and the
+// damaged local files it replaced.
+func write(dir string, files []File) (rejected, repaired []string, err error) {
 	sort.SliceStable(files, func(i, j int) bool { return files[j].Path == "sec.json" && files[i].Path != "sec.json" })
 	for _, f := range files {
-		if err := accept(dir, f); err != nil {
+		replace, err := accept(dir, f)
+		if err != nil {
 			rejected = append(rejected, f.Path+": "+err.Error())
 			continue
 		}
 		dst := filepath.Join(dir, filepath.FromSlash(f.Path))
-		if _, err := os.Stat(dst); err == nil {
+		if _, err := os.Lstat(dst); err == nil && !replace {
 			continue
 		}
 		if err := store.WriteFileAtomic(dst, f.Data); err != nil {
-			return rejected, err
+			return rejected, repaired, err
+		}
+		if replace {
+			repaired = append(repaired, f.Path)
 		}
 	}
-	if store.Exists(dir) {
-		st, err := store.Open(dir)
-		if err == nil {
-			err = st.PruneRevoked()
-		}
-		if err != nil {
-			return rejected, err
-		}
-	}
-	return rejected, nil
+	return rejected, repaired, nil
 }
 
 func read(dir string, paths []string) ([]File, error) {
@@ -193,30 +216,48 @@ func read(dir string, paths []string) ([]File, error) {
 		if !ValidPath(p) {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(p)))
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
+		data, err := readFile(filepath.Join(dir, filepath.FromSlash(p)))
 		if err != nil {
-			return nil, err
+			continue
 		}
 		out = append(out, File{Path: p, Sum: sum(data), Data: data})
 	}
 	return out, nil
 }
 
+// maxMessage bounds one protocol message.
+const maxMessage = 256 << 20
+
 type conn struct {
-	dec *json.Decoder
+	r   *bufio.Reader
 	enc *json.Encoder
 }
 
 func newConn(r io.Reader, w io.Writer) *conn {
-	return &conn{dec: json.NewDecoder(bufio.NewReader(r)), enc: json.NewEncoder(w)}
+	return &conn{r: bufio.NewReader(r), enc: json.NewEncoder(w)}
 }
 
 func (c *conn) recv() (*message, error) {
+	var line []byte
+	for {
+		chunk, err := c.r.ReadSlice('\n')
+		line = append(line, chunk...)
+		if len(line) > maxMessage {
+			return nil, errors.New("message too large")
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) && len(line) > 0 {
+				return nil, io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+		break
+	}
 	var m message
-	if err := c.dec.Decode(&m); err != nil {
+	if err := json.Unmarshal(line, &m); err != nil {
 		return nil, err
 	}
 	if m.Type == "error" {
@@ -263,7 +304,7 @@ func Serve(dir, host string, r io.Reader, w io.Writer) error {
 			if storeID(dir) == "" && !m.Init && len(m.Files) > 0 {
 				return failf("%s has no store; not creating one without --init", host)
 			}
-			rejected, err := write(dir, m.Files)
+			rejected, repaired, err := write(dir, m.Files)
 			if err != nil {
 				return failf("writing to %s: %v", host, err)
 			}
@@ -271,7 +312,7 @@ func Serve(dir, host string, r io.Reader, w io.Writer) error {
 			if err != nil {
 				return failf("reading on %s: %v", host, err)
 			}
-			if err := c.enc.Encode(message{Type: "exchanged", Files: files, Rejected: rejected}); err != nil {
+			if err := c.enc.Encode(message{Type: "exchanged", Files: files, Rejected: rejected, Repaired: repaired}); err != nil {
 				return err
 			}
 		default:
@@ -323,17 +364,19 @@ func Open(dir, host string, r io.Reader, w io.Writer, closer io.Closer) (*Sessio
 
 // Round is what one exchange did.
 type Round struct {
-	Sent     []string                  // paths sent
+	Sent     []string                  // paths sent (in a dry run: that would be sent)
 	Received map[string]*store.Version // versions received, by path
 	Unlocks  []string                  // unlock files received
-	Fetched  map[string][]byte         // every received file, by path (for dry runs)
 	Rejected []string                  // files either side refused, with reasons
-	Mismatch []string                  // same path, different content on each side
+	Repaired []string                  // damaged copies replaced, "here: path" or "there: path"
+	Mismatch []string                  // same path, different content, neither copy damaged
 }
 
 // Exchange sends the files the other side lacks and fetches the ones this side
-// lacks. With dryRun, nothing is sent and fetched files are not written.
-// Creating a store on an empty side requires init.
+// lacks. Files present on both sides with different content are exchanged too,
+// so whichever side holds a damaged copy gets the good one. With dryRun,
+// nothing is sent and fetched files are not written. Creating a store on an
+// empty side requires init.
 func (s *Session) Exchange(dryRun, init bool) (*Round, error) {
 	local, err := Inventory(s.dir)
 	if err != nil {
@@ -343,18 +386,19 @@ func (s *Session) Exchange(dryRun, init bool) (*Round, error) {
 	for _, f := range local {
 		have[f.Path] = f.Sum
 	}
-	r := &Round{Received: map[string]*store.Version{}, Fetched: map[string][]byte{}}
-	var put []string
+	r := &Round{Received: map[string]*store.Version{}}
+	var put, get []string
+	mismatch := map[string]bool{}
 	for _, f := range local {
 		if rs, ok := s.RemoteFiles[f.Path]; !ok {
 			put = append(put, f.Path)
 		} else if rs != f.Sum {
-			r.Mismatch = append(r.Mismatch, f.Path)
+			mismatch[f.Path] = true
+			put = append(put, f.Path)
 		}
 	}
-	var get []string
 	for p := range s.RemoteFiles {
-		if _, ok := have[p]; !ok {
+		if hs, ok := have[p]; !ok || hs != s.RemoteFiles[p] {
 			get = append(get, p)
 		}
 	}
@@ -366,10 +410,14 @@ func (s *Session) Exchange(dryRun, init bool) (*Round, error) {
 		return nil, errors.New("this machine has no store yet")
 	}
 	var files []File
-	if !dryRun {
-		if files, err = read(s.dir, put); err != nil {
-			return nil, err
+	if dryRun {
+		for _, p := range put {
+			if !mismatch[p] {
+				r.Sent = append(r.Sent, p)
+			}
 		}
+	} else if files, err = read(s.dir, put); err != nil {
+		return nil, err
 	}
 	if len(files) == 0 && len(get) == 0 {
 		return r, nil
@@ -383,18 +431,36 @@ func (s *Session) Exchange(dryRun, init bool) (*Round, error) {
 	}
 	rejectedThere := map[string]bool{}
 	for _, rj := range m.Rejected {
-		r.Rejected = append(r.Rejected, s.RemoteHost+": "+rj)
 		p, _, _ := strings.Cut(rj, ":")
 		rejectedThere[p] = true
+		if !mismatch[p] {
+			r.Rejected = append(r.Rejected, s.RemoteHost+": "+rj)
+		}
+	}
+	for _, p := range m.Repaired {
+		r.Repaired = append(r.Repaired, "there: "+p)
 	}
 	for _, f := range files {
 		if !rejectedThere[f.Path] {
-			r.Sent = append(r.Sent, f.Path)
 			s.RemoteFiles[f.Path] = f.Sum
+			if !mismatch[f.Path] {
+				r.Sent = append(r.Sent, f.Path)
+			}
 		}
 	}
+	wanted := map[string]bool{}
+	for _, p := range get {
+		wanted[p] = true
+	}
+	var incoming []File
 	for _, f := range m.Files {
-		r.Fetched[f.Path] = f.Data
+		if !wanted[f.Path] {
+			continue // only what was asked for
+		}
+		incoming = append(incoming, f)
+		if mismatch[f.Path] {
+			continue // a repair, not a change
+		}
 		if strings.HasPrefix(f.Path, "keys/") {
 			if v, err := store.ParseVersion(f.Path, f.Data); err == nil {
 				r.Received[f.Path] = v
@@ -406,16 +472,28 @@ func (s *Session) Exchange(dryRun, init bool) (*Round, error) {
 	if dryRun {
 		return r, nil
 	}
-	rejected, err := write(s.dir, m.Files)
+	rejected, repaired, err := write(s.dir, incoming)
 	if err != nil {
 		return nil, err
 	}
+	rejectedHere := map[string]bool{}
 	for _, rj := range rejected {
-		r.Rejected = append(r.Rejected, "here: "+rj)
 		p, _, _ := strings.Cut(rj, ":")
+		rejectedHere[p] = true
+		if !mismatch[p] {
+			r.Rejected = append(r.Rejected, "here: "+rj)
+		}
 		delete(r.Received, p)
-		delete(r.Fetched, p)
 	}
+	for _, p := range repaired {
+		r.Repaired = append(r.Repaired, "here: "+p)
+	}
+	for p := range mismatch {
+		if rejectedHere[p] && rejectedThere[p] {
+			r.Mismatch = append(r.Mismatch, p)
+		}
+	}
+	sort.Strings(r.Mismatch)
 	s.LocalStore = storeID(s.dir)
 	return r, nil
 }

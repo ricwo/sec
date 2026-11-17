@@ -110,6 +110,18 @@ func (k *Keys) bodyTag(name string, body []byte) string {
 	return base64.RawStdEncoding.EncodeToString(m.Sum(nil))
 }
 
+// RevocationMarker is the content of a revocation marker for label.
+func (k *Keys) RevocationMarker(label string) []byte {
+	m := hmac.New(sha256.New, k.mac)
+	m.Write([]byte("sec v1 revoke\x00" + label))
+	return []byte("sec revoke v1\n" + base64.RawStdEncoding.EncodeToString(m.Sum(nil)) + "\n")
+}
+
+// VerifyRevocation reports whether marker was written with this store's key.
+func (k *Keys) VerifyRevocation(label string, marker []byte) bool {
+	return k != nil && hmac.Equal(marker, k.RevocationMarker(label))
+}
+
 // Seal encrypts body and returns a version file for h. It fills in h.Body.
 func (k *Keys) Seal(h *Header, body Body) ([]byte, error) {
 	if !ValidName(h.Name) || !ValidID(h.ID) {

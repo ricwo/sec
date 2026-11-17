@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -210,6 +211,10 @@ func unlockRemote(d paths.Dirs, host string, o unlockOpts, remoteSec string) err
 // identity file (plain keys or hardware plugins, which may ask for a touch),
 // then with a passphrase. It returns the identity and a description of the
 // unlock method that worked.
+//
+// An unlock file only counts if what it holds is this store's key, and a
+// revocation marker only counts if that key made it: both arrive by sync from
+// places that may not be trustworthy.
 func obtainIdentity(d paths.Dirs, st *store.Store, passFromStdin bool) (string, string, error) {
 	methods, err := st.UnlockMethods()
 	if err != nil {
@@ -218,12 +223,28 @@ func obtainIdentity(d paths.Dirs, st *store.Store, passFromStdin bool) (string, 
 	var keyed, scrypt []store.UnlockMethod
 	for _, m := range methods {
 		switch {
-		case m.Revoked || m.Path == "":
+		case m.Path == "":
 		case contains(m.Types, "scrypt"):
 			scrypt = append(scrypt, m)
 		default:
 			keyed = append(keyed, m)
 		}
+	}
+	// Unmarked methods first.
+	sort.SliceStable(keyed, func(i, j int) bool { return !keyed[i].Revoked && keyed[j].Revoked })
+	sort.SliceStable(scrypt, func(i, j int) bool { return !scrypt[i].Revoked && scrypt[j].Revoked })
+	check := func(m store.UnlockMethod, identity string) bool {
+		k, err := store.NewKeys(st.Meta, identity)
+		if err != nil {
+			return false
+		}
+		if m.Revoked {
+			if k.VerifyRevocation(m.Label, m.Marker) {
+				return false
+			}
+			warn(fmt.Sprintf("ignoring a removal marker for %s that was not made with the store key", m.Label))
+		}
+		return true
 	}
 	ids, err := loadIdentityFile(d)
 	if err != nil {
@@ -235,7 +256,7 @@ func obtainIdentity(d paths.Dirs, st *store.Store, passFromStdin bool) (string, 
 			if err != nil {
 				continue
 			}
-			if identity, err := store.UnwrapIdentity(data, ids...); err == nil {
+			if identity, err := store.UnwrapIdentity(data, ids...); err == nil && check(m, identity) {
 				return identity, m.Label, nil
 			}
 		}
@@ -248,13 +269,15 @@ func obtainIdentity(d paths.Dirs, st *store.Store, passFromStdin bool) (string, 
 		if err != nil {
 			return "", "", false
 		}
-		pid.SetMaxWorkFactor(22)
+		// sec writes work factor 18; refuse files that would take minutes and
+		// gigabytes to open.
+		pid.SetMaxWorkFactor(20)
 		for _, m := range scrypt {
 			data, err := os.ReadFile(m.Path)
 			if err != nil {
 				continue
 			}
-			if identity, err := store.UnwrapIdentity(data, pid); err == nil {
+			if identity, err := store.UnwrapIdentity(data, pid); err == nil && check(m, identity) {
 				return identity, m.Label, true
 			}
 		}
@@ -386,7 +409,7 @@ func cmdStatus(d paths.Dirs, args []string) error {
 	methods, _ := st.UnlockMethods()
 	var ms []string
 	for _, m := range methods {
-		if !m.Revoked {
+		if m.Path != "" {
 			ms = append(ms, m.Label+dim(" ("+strings.Join(m.Types, ",")+")"))
 		}
 	}
@@ -436,10 +459,14 @@ func cmdRecipients(d paths.Dirs, args []string) error {
 			return err
 		}
 		for _, m := range methods {
-			if m.Revoked {
+			if m.Path == "" {
 				continue
 			}
-			fmt.Printf("%-20s %s\n", m.Label, strings.Join(m.Types, ", "))
+			mark := ""
+			if m.Revoked {
+				mark = "  (marked for removal; takes effect at the next unlock)"
+			}
+			fmt.Printf("%-20s %s%s\n", m.Label, strings.Join(m.Types, ", "), mark)
 		}
 		return nil
 	}
@@ -451,13 +478,22 @@ func cmdRecipients(d paths.Dirs, args []string) error {
 		if len(args) != 2 {
 			return errors.New("usage: sec recipients rm LABEL")
 		}
+		say("Unlock first to prove you may remove a way in:")
+		identity, _, err := obtainIdentity(d, st, false)
+		if err != nil {
+			return err
+		}
+		k, err := store.NewKeys(st.Meta, identity)
+		if err != nil {
+			return err
+		}
 		methods, err := st.UnlockMethods()
 		if err != nil {
 			return err
 		}
 		live, found := 0, false
 		for _, m := range methods {
-			if !m.Revoked {
+			if m.Path != "" && !(m.Revoked && k.VerifyRevocation(m.Label, m.Marker)) {
 				live++
 				found = found || m.Label == args[1]
 			}
@@ -468,7 +504,7 @@ func cmdRecipients(d paths.Dirs, args []string) error {
 		if live == 1 {
 			return errors.New("that is the only way to unlock the store; add another first")
 		}
-		if err := st.RevokeUnlock(args[1]); err != nil {
+		if err := st.RevokeUnlock(k, args[1]); err != nil {
 			return err
 		}
 		say("%s removed %s. Run `sec sync` to remove it on the other machines too.", green("✓"), args[1])

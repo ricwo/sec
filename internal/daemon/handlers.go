@@ -83,14 +83,14 @@ func (s *Server) handleUnlock(req *proto.Request, c *caller) *proto.Response {
 	ev := c.event(proto.OpUnlock)
 	if err := s.unlock(req.Identity, ttl); err != nil {
 		ev.Outcome, ev.Detail = audit.Denied, err.Error()
-		s.record([]audit.Event{ev})
+		s.record(req, []audit.Event{ev})
 		return fail(proto.CodeError, "unlock: %v", err)
 	}
 	ev.Outcome = audit.OK
 	if ttl > 0 {
 		ev.Detail = "for " + ttl.String()
 	}
-	if err := s.record([]audit.Event{ev}); err != nil {
+	if err := s.record(req, []audit.Event{ev}); err != nil {
 		s.lockLocked()
 		return fail(proto.CodeError, "the audit log cannot be written, so sec stays locked: %v", err)
 	}
@@ -101,14 +101,14 @@ func (s *Server) handleLock(req *proto.Request, c *caller) *proto.Response {
 	s.lockLocked()
 	ev := c.event(proto.OpLock)
 	ev.Outcome = audit.OK
-	s.record([]audit.Event{ev})
+	s.record(req, []audit.Event{ev})
 	return &proto.Response{OK: true, Message: "locked"}
 }
 
 func (s *Server) shutdown(req *proto.Request, c *caller) *proto.Response {
 	ev := c.event(proto.OpShutdown)
 	ev.Outcome = audit.OK
-	s.record([]audit.Event{ev})
+	s.record(req, []audit.Event{ev})
 	s.lockLocked()
 	select {
 	case <-s.stop:
@@ -185,7 +185,7 @@ func (s *Server) list(req *proto.Request, c *caller) *proto.Response {
 	if s.keys == nil {
 		ev.Outcome = audit.Locked
 	}
-	if err := s.record([]audit.Event{ev}); err != nil {
+	if err := s.record(req, []audit.Event{ev}); err != nil {
 		return fail(proto.CodeError, "audit log unavailable: %v", err)
 	}
 	pat := strings.ToLower(req.Pattern)
@@ -199,6 +199,8 @@ func (s *Server) list(req *proto.Request, c *caller) *proto.Response {
 			it.Status, it.Section, it.Note = b.Status, b.Section, b.Note
 		} else if s.keys == nil {
 			it.Status = "(locked)"
+		} else {
+			it.Status = "(unreadable)"
 		}
 		hay := strings.ToLower(it.Name + " " + it.Section)
 		if req.Long {
@@ -242,7 +244,7 @@ func (s *Server) values(req *proto.Request, c *caller) *proto.Response {
 			ev.Key, ev.Outcome = w.name, audit.Locked
 			evs = append(evs, ev)
 		}
-		s.record(evs)
+		s.record(req, evs)
 		return fail(proto.CodeLocked, lockedMsg)
 	}
 	var (
@@ -256,6 +258,11 @@ func (s *Server) values(req *proto.Request, c *caller) *proto.Response {
 		ev.Key = w.name
 		e := s.live(w.name)
 		switch {
+		case s.damaged(w.name) != "":
+			ev.Outcome, ev.Detail = audit.Failed, "newest version unreadable"
+			if failure == nil {
+				failure = fail(proto.CodeError, "the newest version of %s cannot be read (damaged, or not written with this store's key): %s. `sec sync` with a machine that has a good copy repairs it; `sec status` lists problems", w.name, s.damaged(w.name))
+			}
 		case e == nil:
 			ev.Outcome, ev.Detail = audit.NotFound, "no such secret"
 			if failure == nil {
@@ -296,36 +303,13 @@ func (s *Server) values(req *proto.Request, c *caller) *proto.Response {
 				evs[i].Outcome, evs[i].Detail, evs[i].ValueFP = audit.Denied, "another secret in the request failed", ""
 			}
 		}
-		s.record(evs)
+		s.record(req, evs)
 		return failure
 	}
-	s.redactEvents(evs)
-	if err := s.record(evs); err != nil {
+	if err := s.record(req, evs); err != nil {
 		return fail(proto.CodeError, "the audit log cannot be written, so no secrets are handed out: %v", err)
 	}
 	return &proto.Response{OK: true, Values: out, Warnings: warnings}
-}
-
-// currentValues maps names to current values, for redaction.
-func (s *Server) currentValues() map[string]string {
-	out := map[string]string{}
-	for n, e := range s.entries {
-		for _, h := range e.Heads {
-			if h.Body != nil && h.Body.Value != "" {
-				out[n] = h.Body.Value
-			}
-		}
-	}
-	return out
-}
-
-func (s *Server) redactEvents(evs []audit.Event) {
-	r := newRedactor(s.currentValues())
-	for i := range evs {
-		evs[i].Argv = r.apply(evs[i].Argv, 2000)
-		evs[i].Parent = r.apply(evs[i].Parent, 4000)
-		evs[i].Reason = r.apply(evs[i].Reason, 500)
-	}
 }
 
 func (s *Server) put(req *proto.Request, c *caller) *proto.Response {
@@ -349,10 +333,8 @@ func (s *Server) put(req *proto.Request, c *caller) *proto.Response {
 		if req.Value == nil || *req.Value == "" {
 			return fail(proto.CodeError, "empty value")
 		}
-		for other, e := range s.entries {
-			if other != name && strings.EqualFold(other, name) && !e.Deleted() {
-				return fail(proto.CodeError, "%s differs from the existing %s only in case, which some filesystems cannot keep apart", name, other)
-			}
+		if other := s.caseTwin(name); other != "" {
+			return fail(proto.CodeError, "%s differs from the existing %s only in case, which some filesystems cannot keep apart", name, other)
 		}
 		if exists && !req.Replace {
 			return fail(proto.CodeError, "%s exists. Use --replace to change its value, or pick a new name such as %s__2", name, name)
@@ -405,18 +387,31 @@ func (s *Server) put(req *proto.Request, c *caller) *proto.Response {
 	if body.Value != "" {
 		ev.ValueFP = s.keys.Fingerprint(body.Value)
 	}
-	s.redactEvents([]audit.Event{ev})
-	if err := s.record([]audit.Event{ev}); err != nil {
+	if err := s.record(req, []audit.Event{ev}); err != nil {
 		return fail(proto.CodeError, "%s was written but the audit log failed: %v", name, err)
 	}
 	s.refresh()
 	return &proto.Response{OK: true, Version: v.ID}
 }
 
+// caseTwin returns an existing name (current or deleted) that equals name
+// except for case. macOS filesystems usually treat the two as one directory.
+func (s *Server) caseTwin(name string) string {
+	for other := range s.entries {
+		if other != name && strings.EqualFold(other, name) {
+			return other
+		}
+	}
+	return ""
+}
+
 func (s *Server) info(v *store.Version, heads map[string]bool) proto.VersionInfo {
 	vi := proto.VersionInfo{
 		ID: v.ID, Time: v.Time.UTC().Format(time.RFC3339), Host: v.Host, By: v.By, Op: v.Op,
 		Parents: v.Parents, Head: heads[v.ID],
+	}
+	if v.Err != "" {
+		vi.Status = "(unreadable)"
 	}
 	if b := v.Body; b != nil {
 		vi.Status, vi.Note, vi.Section = b.Status, b.Note, b.Section
@@ -435,7 +430,7 @@ func (s *Server) history(req *proto.Request, c *caller) *proto.Response {
 	if e == nil {
 		ev.Outcome = audit.NotFound
 	}
-	if err := s.record([]audit.Event{ev}); err != nil {
+	if err := s.record(req, []audit.Event{ev}); err != nil {
 		return fail(proto.CodeError, "audit log unavailable: %v", err)
 	}
 	if e == nil {
@@ -479,7 +474,7 @@ func (s *Server) conflictList() []proto.Conflict {
 func (s *Server) conflicts(req *proto.Request, c *caller) *proto.Response {
 	ev := c.event(proto.OpConflicts)
 	ev.Outcome = audit.OK
-	if err := s.record([]audit.Event{ev}); err != nil {
+	if err := s.record(req, []audit.Event{ev}); err != nil {
 		return fail(proto.CodeError, "audit log unavailable: %v", err)
 	}
 	return &proto.Response{OK: true, Conflicts: s.conflictList()}
@@ -559,8 +554,7 @@ func (s *Server) resolve(req *proto.Request, c *caller) *proto.Response {
 		ev.ValueFP = s.keys.Fingerprint(body.Value)
 	}
 	evs = append(evs, ev)
-	s.redactEvents(evs)
-	if err := s.record(evs); err != nil {
+	if err := s.record(req, evs); err != nil {
 		return fail(proto.CodeError, "resolved, but the audit log failed: %v", err)
 	}
 	s.refresh()
@@ -585,20 +579,25 @@ func (s *Server) importEntries(req *proto.Request, c *caller) *proto.Response {
 		if !store.ValidName(in.Name) {
 			return fail(proto.CodeError, "%q is not a valid name", in.Name)
 		}
+		if other := s.caseTwin(in.Name); other != "" {
+			return fail(proto.CodeError, "%s differs from the existing %s only in case, which some filesystems cannot keep apart; rename one first", in.Name, other)
+		}
+	}
+	for _, in := range req.Entries {
 		body := store.Body{Value: in.Value, Status: in.Status, Note: in.Note, Section: in.Section}
 		e := s.entries[in.Name]
 		var parents []string
 		if e != nil {
 			parents = e.HeadIDs()
-			if !e.Deleted() {
-				if !e.Conflict && e.Current.Body != nil && *e.Current.Body == body {
-					res.Same = append(res.Same, in.Name)
-					continue
-				}
-				if !req.Replace {
-					res.Differs = append(res.Differs, in.Name)
-					continue
-				}
+			if !e.Deleted() && !e.Conflict && e.Current.Body != nil && *e.Current.Body == body {
+				res.Same = append(res.Same, in.Name)
+				continue
+			}
+			// Secrets that differ here, including ones deleted here, are left
+			// alone: importing the same file again must not undo later changes.
+			if !req.Replace {
+				res.Differs = append(res.Differs, in.Name)
+				continue
 			}
 		}
 		if req.DryRun {
@@ -623,8 +622,7 @@ func (s *Server) importEntries(req *proto.Request, c *caller) *proto.Response {
 		evs = append(evs, ev)
 	}
 	if len(evs) > 0 {
-		s.redactEvents(evs)
-		if err := s.record(evs); err != nil {
+		if err := s.record(req, evs); err != nil {
 			return fail(proto.CodeError, "imported, but the audit log failed: %v", err)
 		}
 		s.refresh()
@@ -638,7 +636,7 @@ func (s *Server) fingerprint(req *proto.Request, c *caller) *proto.Response {
 	}
 	ev := c.event(proto.OpFingerprint)
 	ev.Outcome = audit.OK
-	if err := s.record([]audit.Event{ev}); err != nil {
+	if err := s.record(req, []audit.Event{ev}); err != nil {
 		return fail(proto.CodeError, "audit log unavailable: %v", err)
 	}
 	v := ""

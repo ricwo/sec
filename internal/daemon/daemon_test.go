@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ricwo/sec/internal/agent"
 	"github.com/ricwo/sec/internal/audit"
@@ -242,7 +243,7 @@ func TestCommandOf(t *testing.T) {
 }
 
 func TestRedactor(t *testing.T) {
-	r := newRedactor(map[string]string{"SHORT": "abc", "K": "secret-value-1"})
+	r := newRedactor([]nameValue{{"SHORT", "abc"}, {"K", "secret-value-1"}})
 	got := r.apply(`echo secret-value-1 abc; curl --token tok123 -H "Authorization: Bearer xyz" API_KEY=hunter2 ghp_aaaaaaaaaaaaaaaaaaaaaaaa`, 0)
 	for _, leak := range []string{"secret-value-1", "tok123", "xyz", "hunter2", "ghp_aaaa"} {
 		if strings.Contains(got, leak) {
@@ -251,5 +252,104 @@ func TestRedactor(t *testing.T) {
 	}
 	if !strings.Contains(got, "[sec:K]") || !strings.Contains(got, "abc") {
 		t.Fatalf("got %q", got)
+	}
+}
+
+func TestValueBeingAddedIsRedacted(t *testing.T) {
+	f := newFixture(t)
+	f.unlock(t)
+	who := func() *caller {
+		c := agentCaller()
+		c.command = "printf 'Hunter2-db-password-77' | sec add DB_PASSWORD"
+		return c
+	}
+	if r := f.s.Handle(&proto.Request{Op: proto.OpAdd, Name: "DB_PASSWORD", Value: ptr("Hunter2-db-password-77")}, who); !r.OK {
+		t.Fatal(r.Error)
+	}
+	// Failures are logged too, and must not keep values either.
+	f.s.Handle(&proto.Request{Op: proto.OpGet, Specs: []string{"NOPE"}, Reason: "compare with Hunter2-db-password-77"}, who)
+	evs, _ := f.s.log.Query(audit.Filter{})
+	for _, e := range evs {
+		if strings.Contains(e.Parent+e.Reason+e.Detail+e.Argv, "Hunter2") {
+			t.Fatalf("value in audit row: %+v", e)
+		}
+	}
+}
+
+func TestReplacedStoreLocks(t *testing.T) {
+	f := newFixture(t)
+	f.unlock(t)
+	os.RemoveAll(f.dirs.Store)
+	_, rcp, _ := store.GenerateIdentity()
+	if _, err := store.Create(f.dirs.Store, rcp); err != nil {
+		t.Fatal(err)
+	}
+	r := f.do(t, &proto.Request{Op: proto.OpAdd, Name: "A", Value: ptr("a")})
+	if r.OK || r.Code != proto.CodeLocked {
+		t.Fatalf("wrote to a replaced store with the old key: %+v", r)
+	}
+}
+
+func TestDamagedHeadFailsLoudly(t *testing.T) {
+	f := newFixture(t)
+	f.unlock(t)
+	f.do(t, &proto.Request{Op: proto.OpAdd, Name: "FOO", Value: ptr("old-rotated-value")})
+	f.do(t, &proto.Request{Op: proto.OpAdd, Name: "FOO", Value: ptr("new-value"), Replace: true})
+	e := f.s.entries["FOO"]
+	os.WriteFile(e.Current.Path, e.Current.Raw[:30], 0o600)
+	f.s.cache = map[string]*store.Version{}
+	r := f.do(t, &proto.Request{Op: proto.OpGet, Specs: []string{"FOO"}})
+	if r.OK {
+		t.Fatalf("served %q from an older version", r.Values[0].Value)
+	}
+	if !strings.Contains(r.Error, "cannot be read") {
+		t.Fatalf("error: %s", r.Error)
+	}
+}
+
+func TestReimportDoesNotResurrect(t *testing.T) {
+	f := newFixture(t)
+	f.unlock(t)
+	entries := []proto.ImportEntry{{Name: "OLD_TOKEN", Value: "leaked"}}
+	f.do(t, &proto.Request{Op: proto.OpImport, Entries: entries})
+	f.do(t, &proto.Request{Op: proto.OpRemove, Name: "OLD_TOKEN"})
+	r := f.do(t, &proto.Request{Op: proto.OpImport, Entries: entries})
+	if len(r.Import.Differs) != 1 {
+		t.Fatalf("import: %+v", r.Import)
+	}
+	if g := f.do(t, &proto.Request{Op: proto.OpGet, Specs: []string{"OLD_TOKEN"}}); g.OK {
+		t.Fatal("deleted secret came back")
+	}
+}
+
+func TestTTLLocks(t *testing.T) {
+	f := newFixture(t)
+	if r := f.do(t, &proto.Request{Op: proto.OpUnlock, Identity: f.identity, TTL: "1h"}); !r.OK {
+		t.Fatal(r.Error)
+	}
+	if f.s.expires.Round(0) != f.s.expires {
+		t.Fatal("expiry uses the monotonic clock, which stops while the machine sleeps")
+	}
+	f.s.expires = time.Now().Add(-time.Second).Round(0)
+	if r := f.do(t, &proto.Request{Op: proto.OpStatus}); !r.Status.Locked {
+		t.Fatal("still unlocked after the period ended")
+	}
+}
+
+func TestLockWorksWhenStoreUnreadable(t *testing.T) {
+	f := newFixture(t)
+	f.unlock(t)
+	f.do(t, &proto.Request{Op: proto.OpAdd, Name: "A", Value: ptr("a")})
+	dir := filepath.Join(f.dirs.Store, "keys", "A")
+	os.Chmod(dir, 0)
+	defer os.Chmod(dir, 0o700)
+	if os.Getuid() == 0 {
+		t.Skip("root reads anything")
+	}
+	if r := f.do(t, &proto.Request{Op: proto.OpLock}); !r.OK {
+		t.Fatalf("lock failed: %s", r.Error)
+	}
+	if f.s.keys != nil {
+		t.Fatal("still unlocked")
 	}
 }

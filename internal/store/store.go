@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -136,12 +137,41 @@ type Version struct {
 	Body *Body
 	// Raw holds the file contents, kept so a locked reader can decrypt later.
 	Raw []byte
+	// Err is set when the version could not be verified or decrypted.
+	Err string
+	// stamp is the file's size and modification time when it was read.
+	stamp string
 }
 
-// Problem is a file the store could not read.
+// Problem is a file the store could not read. Name and ID are set when the
+// file's location says which version it should be.
 type Problem struct {
 	Path string
+	Name string
+	ID   string
 	Err  string
+}
+
+// MaxFileSize bounds every store file. Versions are a few kilobytes.
+const MaxFileSize = 1 << 20
+
+func readSmall(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
+	}
+	if fi.Size() > MaxFileSize {
+		return nil, fmt.Errorf("larger than %d bytes", MaxFileSize)
+	}
+	return io.ReadAll(io.LimitReader(f, MaxFileSize+1))
 }
 
 // Scan reads every version header in the store. It does not decrypt anything.
@@ -163,7 +193,8 @@ func (s *Store) Scan(cache map[string]*Version) (map[string][]*Version, []Proble
 		dir := filepath.Join(s.Dir, "keys", n.Name())
 		files, err := os.ReadDir(dir)
 		if err != nil {
-			return nil, nil, err
+			problems = append(problems, Problem{Path: dir, Name: n.Name(), Err: err.Error()})
+			continue
 		}
 		for _, f := range files {
 			id, ok := strings.CutSuffix(f.Name(), ".sec")
@@ -171,25 +202,29 @@ func (s *Store) Scan(cache map[string]*Version) (map[string][]*Version, []Proble
 				continue
 			}
 			path := filepath.Join(dir, f.Name())
-			if v, ok := cache[path]; ok {
+			stamp := ""
+			if info, err := f.Info(); err == nil {
+				stamp = fmt.Sprintf("%d:%d", info.Size(), info.ModTime().UnixNano())
+			}
+			if v, ok := cache[path]; ok && v.stamp == stamp {
 				out[n.Name()] = append(out[n.Name()], v)
 				continue
 			}
-			data, err := os.ReadFile(path)
+			data, err := readSmall(path)
 			if err != nil {
-				problems = append(problems, Problem{path, err.Error()})
+				problems = append(problems, Problem{Path: path, Name: n.Name(), ID: id, Err: err.Error()})
 				continue
 			}
 			raw, err := parseVersion(data)
 			if err != nil {
-				problems = append(problems, Problem{path, err.Error()})
+				problems = append(problems, Problem{Path: path, Name: n.Name(), ID: id, Err: err.Error()})
 				continue
 			}
 			if raw.Header.Name != n.Name() || raw.Header.ID != id {
-				problems = append(problems, Problem{path, "header does not match the file's location"})
+				problems = append(problems, Problem{Path: path, Name: n.Name(), ID: id, Err: "header does not match the file's location"})
 				continue
 			}
-			v := &Version{Header: raw.Header, Path: path, Raw: data}
+			v := &Version{Header: raw.Header, Path: path, Raw: data, stamp: stamp}
 			if cache != nil {
 				cache[path] = v
 			}
@@ -244,10 +279,14 @@ func (s *Store) Write(k *Keys, name string, parents []string, op, host, by strin
 
 // UnlockMethod is one unlock file.
 type UnlockMethod struct {
-	Label   string
-	Path    string
-	Types   []string // recipient types the store identity is wrapped to
+	Label string
+	Path  string   // empty when only a revocation marker is left
+	Types []string // recipient types the store identity is wrapped to
+	// Revoked is set when a revocation marker exists. Markers travel with sync
+	// and anyone can write a file, so a marker counts only once it verifies
+	// against the store key (Keys.VerifyRevocation).
 	Revoked bool
+	Marker  []byte
 }
 
 // UnlockMethods lists unlock files, including revoked ones.
@@ -260,10 +299,11 @@ func (s *Store) UnlockMethods() ([]UnlockMethod, error) {
 	if err != nil {
 		return nil, err
 	}
-	revoked := map[string]bool{}
+	revoked := map[string][]byte{}
 	for _, e := range entries {
 		if l, ok := strings.CutSuffix(e.Name(), ".revoked"); ok && ValidLabel(l) {
-			revoked[l] = true
+			data, _ := readSmall(filepath.Join(dir, e.Name()))
+			revoked[l] = append([]byte{}, data...)
 		}
 	}
 	var out []UnlockMethod
@@ -274,16 +314,17 @@ func (s *Store) UnlockMethods() ([]UnlockMethod, error) {
 			continue
 		}
 		path := filepath.Join(dir, e.Name())
-		data, err := os.ReadFile(path)
+		data, err := readSmall(path)
 		if err != nil {
-			return nil, err
+			continue
 		}
 		seen[l] = true
-		out = append(out, UnlockMethod{Label: l, Path: path, Types: StanzaTypes(data), Revoked: revoked[l]})
+		marker, isRevoked := revoked[l]
+		out = append(out, UnlockMethod{Label: l, Path: path, Types: StanzaTypes(data), Revoked: isRevoked, Marker: marker})
 	}
-	for l := range revoked {
+	for l, marker := range revoked {
 		if !seen[l] {
-			out = append(out, UnlockMethod{Label: l, Revoked: true})
+			out = append(out, UnlockMethod{Label: l, Revoked: true, Marker: marker})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Label < out[j].Label })
@@ -307,29 +348,56 @@ func (s *Store) AddUnlock(label string, data []byte) error {
 	return WriteFileAtomic(filepath.Join(s.Dir, "unlock", label+".age"), data)
 }
 
-// RevokeUnlock marks an unlock method removed and deletes its file. The marker
-// travels with sync, so the file is removed everywhere.
-func (s *Store) RevokeUnlock(label string) error {
-	if err := WriteFileAtomic(filepath.Join(s.Dir, "unlock", label+".revoked"), nil); err != nil {
+// RevokeUnlock removes an unlock method on every machine: it writes a marker,
+// authenticated with the store key, that sync carries everywhere, and deletes
+// the unlock file here.
+func (s *Store) RevokeUnlock(k *Keys, label string) error {
+	if err := WriteFileAtomic(filepath.Join(s.Dir, "unlock", label+".revoked"), k.RevocationMarker(label)); err != nil {
 		return err
 	}
-	return s.PruneRevoked()
+	_, _, err := s.PruneRevoked(k)
+	return err
 }
 
-// PruneRevoked deletes unlock files that have a revocation marker.
-func (s *Store) PruneRevoked() error {
+// PruneRevoked deletes unlock files whose revocation marker verifies, but never
+// the last unlock method left, and deletes markers that do not verify, which
+// were not written with the store key. It returns the labels of both.
+func (s *Store) PruneRevoked(k *Keys) (pruned, forged []string, err error) {
 	ms, err := s.UnlockMethods()
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
+	live := 0
 	for _, m := range ms {
-		if m.Revoked && m.Path != "" {
-			if err := os.Remove(m.Path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return err
-			}
+		if m.Path != "" && !(m.Revoked && k.VerifyRevocation(m.Label, m.Marker)) {
+			live++
 		}
 	}
-	return nil
+	for _, m := range ms {
+		if !m.Revoked {
+			continue
+		}
+		if !k.VerifyRevocation(m.Label, m.Marker) {
+			if err := os.Remove(filepath.Join(s.Dir, "unlock", m.Label+".revoked")); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return pruned, forged, err
+			}
+			forged = append(forged, m.Label)
+			continue
+		}
+		if m.Path == "" {
+			continue
+		}
+		if live == 0 {
+			// Every method is revoked; keep this one rather than lock the store forever.
+			live++
+			continue
+		}
+		if err := os.Remove(m.Path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return pruned, forged, err
+		}
+		pruned = append(pruned, m.Label)
+	}
+	return pruned, forged, nil
 }
 
 // ParseVersion reads a version file's header without decrypting it, and checks
