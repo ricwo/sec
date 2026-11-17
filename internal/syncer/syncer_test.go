@@ -183,17 +183,23 @@ func TestRefusesForeignStoreAndBadPaths(t *testing.T) {
 			t.Errorf("%q accepted", bad)
 		}
 	}
-	if err := accept(p.a.Dir, File{Path: "../evil", Data: []byte("x"), Sum: sum([]byte("x"))}); err == nil {
+	if _, err := accept(p.a.Dir, File{Path: "../evil", Data: []byte("x"), Sum: sum([]byte("x"))}); err == nil {
 		t.Fatal("path escape accepted")
+	}
+	big := make([]byte, store.MaxFileSize+1)
+	if _, err := accept(p.a.Dir, File{Path: "unlock/big.age", Data: big, Sum: sum(big)}); err == nil {
+		t.Fatal("oversized file accepted")
 	}
 }
 
-func TestDamagedCopyIsNotOverwritten(t *testing.T) {
+func TestIntactCopyIsNotOverwritten(t *testing.T) {
 	p := newPair(t)
 	v, _ := p.a.Write(p.k, "A", nil, store.OpSet, "a", "", store.Body{Value: "1"})
 	rel := filepath.ToSlash(filepath.Join("keys", "A", v.ID+".sec"))
+	// b holds a different, well-formed file at the same path.
+	other := strings.Replace(string(v.Raw), `"host":"a"`, `"host":"b"`, 1)
 	os.MkdirAll(filepath.Join(p.b.Dir, "keys", "A"), 0o700)
-	os.WriteFile(filepath.Join(p.b.Dir, filepath.FromSlash(rel)), []byte("damaged"), 0o600)
+	os.WriteFile(filepath.Join(p.b.Dir, filepath.FromSlash(rel)), []byte(other), 0o600)
 	s := session(t, p.a.Dir, p.b.Dir)
 	r, err := s.Exchange(false, false)
 	if err != nil {
@@ -201,33 +207,82 @@ func TestDamagedCopyIsNotOverwritten(t *testing.T) {
 	}
 	s.Close()
 	if len(r.Mismatch) != 1 || r.Mismatch[0] != rel {
-		t.Fatalf("mismatch not reported: %v", r.Mismatch)
+		t.Fatalf("mismatch not reported: %+v", r)
 	}
 	got, _ := os.ReadFile(filepath.Join(p.a.Dir, filepath.FromSlash(rel)))
-	if string(got) == "damaged" {
-		t.Fatal("good copy overwritten")
+	if string(got) != string(v.Raw) {
+		t.Fatal("intact copy overwritten")
 	}
 }
 
-func TestRevokedUnlockIsPrunedEverywhere(t *testing.T) {
+func TestDamagedCopyIsRepaired(t *testing.T) {
 	p := newPair(t)
-	if err := p.a.RevokeUnlock("passphrase"); err != nil {
+	v, _ := p.a.Write(p.k, "A", nil, store.OpSet, "a", "", store.Body{Value: "1"})
+	s := session(t, p.a.Dir, p.b.Dir)
+	s.Exchange(false, false)
+	s.Close()
+	path := filepath.Join(p.a.Dir, "keys", "A", v.ID+".sec")
+	os.WriteFile(path, v.Raw[:20], 0o600) // truncated
+	s = session(t, p.a.Dir, p.b.Dir)
+	r, err := s.Exchange(false, false)
+	if err != nil {
 		t.Fatal(err)
 	}
+	s.Close()
+	if len(r.Repaired) != 1 || !strings.HasPrefix(r.Repaired[0], "here: ") {
+		t.Fatalf("not repaired: %+v", r)
+	}
+	if got, _ := os.ReadFile(path); string(got) != string(v.Raw) {
+		t.Fatal("damaged copy kept")
+	}
+	if len(r.Received) != 0 || len(r.Sent) != 0 {
+		t.Fatalf("a repair is not a change: %+v", r)
+	}
+	// The damaged side being the server works too.
+	os.WriteFile(filepath.Join(p.b.Dir, "keys", "A", v.ID+".sec"), []byte("junk"), 0o600)
+	s = session(t, p.a.Dir, p.b.Dir)
+	r, _ = s.Exchange(false, false)
+	s.Close()
+	if len(r.Repaired) != 1 || !strings.HasPrefix(r.Repaired[0], "there: ") {
+		t.Fatalf("remote not repaired: %+v", r)
+	}
+}
+
+func TestDryRunReportsOutgoing(t *testing.T) {
+	p := newPair(t)
+	p.a.Write(p.k, "MINE", nil, store.OpSet, "a", "", store.Body{Value: "1"})
+	s := session(t, p.a.Dir, p.b.Dir)
+	r, err := s.Exchange(true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if len(r.Sent) != 1 {
+		t.Fatalf("dry run should list what it would send: %+v", r.Sent)
+	}
+	if _, ok := entries(t, p.b)["MINE"]; ok {
+		t.Fatal("dry run sent a file")
+	}
+}
+
+func TestSyncNeverDeletes(t *testing.T) {
+	p := newPair(t)
+	// A forged revocation marker in the other copy, as anyone with write
+	// access to a backup folder could leave.
+	os.WriteFile(filepath.Join(p.b.Dir, "unlock", "passphrase.revoked"), nil, 0o600)
 	s := session(t, p.a.Dir, p.b.Dir)
 	if _, err := s.Exchange(false, false); err != nil {
 		t.Fatal(err)
 	}
 	s.Close()
-	if _, err := os.Stat(filepath.Join(p.b.Dir, "unlock", "passphrase.age")); !os.IsNotExist(err) {
-		t.Fatal("revoked unlock file still present on the other side")
+	for _, dir := range []string{p.a.Dir, p.b.Dir} {
+		if _, err := os.Stat(filepath.Join(dir, "unlock", "passphrase.age")); err != nil {
+			t.Fatalf("sync deleted an unlock file in %s", dir)
+		}
 	}
-	// Syncing back must not resurrect it.
-	s = session(t, p.b.Dir, p.a.Dir)
-	s.Exchange(false, false)
-	s.Close()
-	if _, err := os.Stat(filepath.Join(p.a.Dir, "unlock", "passphrase.age")); !os.IsNotExist(err) {
-		t.Fatal("revoked unlock file came back")
+	// With the store key, the forged marker is recognised and removed.
+	if _, forged, _ := p.a.PruneRevoked(p.k); len(forged) != 1 {
+		t.Fatal("forged marker not detected")
 	}
 }
 

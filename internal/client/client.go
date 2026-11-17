@@ -100,7 +100,12 @@ func waitDial(sock string, d time.Duration) (net.Conn, error) {
 // sec service is installed, otherwise as a detached process.
 func Start(dirs paths.Dirs) error {
 	if startService() {
-		return nil
+		if c, err := waitDial(dirs.Sock, 3*time.Second); err == nil {
+			c.Close()
+			return nil
+		}
+		// The service runs with a different environment (another socket or
+		// store); start a daemon for this one.
 	}
 	exe, err := os.Executable()
 	if err != nil {

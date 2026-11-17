@@ -90,14 +90,24 @@ func Parse(text string) (*Result, error) {
 			return nil, fmt.Errorf("line %d (%s): %w", i+1, name, err)
 		}
 		i += consumed
-		if prev, dup := seen[name]; dup {
-			return nil, fmt.Errorf("%s appears twice (lines %d and %d)", name, prev, start+1)
-		}
-		seen[name] = start + 1
-		res.Entries = append(res.Entries, Entry{
+		entry := Entry{
 			Name: name, Value: value, Section: section,
 			Status: noteStatus, Note: noteText, Commented: commented, Line: start + 1,
-		})
+		}
+		if prev, dup := seen[name]; dup {
+			// A commented-out copy of a variable that is also set (an old value
+			// kept for reference) gives way to the live one, as in python-dotenv.
+			switch {
+			case commented:
+				continue
+			case res.Entries[prev].Commented:
+				res.Entries[prev] = entry
+				continue
+			}
+			return nil, fmt.Errorf("%s appears twice (lines %d and %d)", name, res.Entries[prev].Line, start+1)
+		}
+		seen[name] = len(res.Entries)
+		res.Entries = append(res.Entries, entry)
 	}
 	return res, nil
 }

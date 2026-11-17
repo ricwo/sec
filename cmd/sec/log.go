@@ -242,9 +242,18 @@ func readValue(prompt string) (string, error) {
 	if stdinTTY {
 		return readSecret(prompt)
 	}
-	b, err := io.ReadAll(io.LimitReader(os.Stdin, 1<<20))
+	return readStdin()
+}
+
+// readStdin reads a value from stdin, without its trailing newline.
+func readStdin() (string, error) {
+	const limit = 1 << 20
+	b, err := io.ReadAll(io.LimitReader(os.Stdin, limit+1))
 	if err != nil {
 		return "", err
+	}
+	if len(b) > limit {
+		return "", fmt.Errorf("the value is larger than %d bytes; sec stores keys and tokens, not files", limit)
 	}
 	return strings.TrimRight(string(b), "\r\n"), nil
 }

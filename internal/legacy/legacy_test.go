@@ -85,3 +85,13 @@ func TestUnterminatedQuote(t *testing.T) {
 		t.Fatal("unterminated quote accepted")
 	}
 }
+
+func TestCommentedCopyOfLiveVariable(t *testing.T) {
+	res, err := Parse("# DATABASE_URL=postgres://old\nDATABASE_URL=postgres://new\n# DATABASE_URL=postgres://older\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Entries) != 1 || res.Entries[0].Value != "postgres://new" || res.Entries[0].Commented {
+		t.Fatalf("%+v", res.Entries)
+	}
+}

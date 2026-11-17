@@ -2,11 +2,14 @@ package daemon
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 
 	"github.com/ricwo/sec/internal/agent"
 	"github.com/ricwo/sec/internal/audit"
@@ -140,11 +143,11 @@ type redactor struct {
 
 type nameValue struct{ name, value string }
 
-func newRedactor(values map[string]string) *redactor {
+func newRedactor(values []nameValue) *redactor {
 	r := &redactor{}
-	for n, v := range values {
-		if len(v) >= 6 {
-			r.values = append(r.values, nameValue{n, v})
+	for _, nv := range values {
+		if len(nv.value) >= 6 {
+			r.values = append(r.values, nv)
 		}
 	}
 	// Longest first, so a value containing another is replaced whole.
@@ -185,7 +188,7 @@ func gitInfo(dir string) (repo, branch string) {
 		if err == nil {
 			gitdir := dotgit
 			if !fi.IsDir() {
-				b, err := os.ReadFile(dotgit)
+				b, err := readSmallRegular(dotgit)
 				if err != nil {
 					return d, ""
 				}
@@ -198,7 +201,7 @@ func gitInfo(dir string) (repo, branch string) {
 				}
 				gitdir = p
 			}
-			head, err := os.ReadFile(filepath.Join(gitdir, "HEAD"))
+			head, err := readSmallRegular(filepath.Join(gitdir, "HEAD"))
 			if err != nil {
 				return d, ""
 			}
@@ -215,4 +218,22 @@ func gitInfo(dir string) (repo, branch string) {
 			return "", ""
 		}
 	}
+}
+
+// readSmallRegular reads at most 4 KiB from a regular file without blocking:
+// the caller controls these paths and could point them at a FIFO or a device.
+func readSmallRegular(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
+	}
+	return io.ReadAll(io.LimitReader(f, 4096))
 }

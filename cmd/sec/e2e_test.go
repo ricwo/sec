@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 var binary string
@@ -199,5 +200,69 @@ func TestImportLegacyFile(t *testing.T) {
 	_, errs, _ = a.run("", "import", file)
 	if !strings.Contains(errs, "0 added, 0 updated, 2 unchanged") {
 		t.Fatalf("second import: %s", errs)
+	}
+}
+
+func TestForgedRemovalInBackupDoesNotLockOut(t *testing.T) {
+	a := newMachine(t)
+	a.ok(pass, "init", "--stdin")
+	a.ok("v", "add", "KEY")
+	backup := filepath.Join(a.root, "backup")
+	a.ok("", "sync", backup, "--init")
+	// Someone with write access to the backup folder drops a removal marker.
+	os.WriteFile(filepath.Join(backup, "unlock", "passphrase.revoked"), nil, 0o600)
+	a.ok("", "sync", backup)
+	if _, err := os.Stat(filepath.Join(a.store(), "unlock", "passphrase.age")); err != nil {
+		t.Fatal("sync deleted the unlock file")
+	}
+	a.ok("", "daemon", "--stop")
+	a.ok(pass, "unlock", "--stdin")
+	a.ok("", "get", "KEY")
+}
+
+func TestCommentedOutIsNeverServed(t *testing.T) {
+	a := newMachine(t)
+	a.ok(pass, "init", "--stdin")
+	file := filepath.Join(a.root, "group.env")
+	os.WriteFile(file, []byte("# ACTIVE (200)\nOPENAI_API_KEY=sk-new\n# OPENAI_API_KEY_OLD=sk-old\n"), 0o600)
+	a.ok("", "import", file)
+	a.code(2, "", "get", "OPENAI_API_KEY_OLD")
+}
+
+func TestSyncToUnwritableDirFailsFast(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root writes anywhere")
+	}
+	a := newMachine(t)
+	a.ok(pass, "init", "--stdin")
+	dir := filepath.Join(a.root, "ro")
+	a.ok("", "sync", dir, "--init")
+	a.ok("v", "add", "NEW")
+	os.Chmod(dir, 0o555)
+	defer os.Chmod(dir, 0o755)
+	done := make(chan int, 1)
+	go func() { _, _, code := a.run("", "sync", dir); done <- code }()
+	select {
+	case code := <-done:
+		if code == 0 {
+			t.Fatal("sync into an unwritable directory reported success")
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("sync hung")
+	}
+}
+
+func TestDryRunAndOversizedInput(t *testing.T) {
+	a := newMachine(t)
+	a.ok(pass, "init", "--stdin")
+	dir := filepath.Join(a.root, "other")
+	a.ok("", "sync", dir, "--init")
+	a.ok("v", "add", "MINE")
+	if _, errs, _ := a.run("", "sync", "-n", dir); !strings.Contains(errs, "would be added: MINE") {
+		t.Fatalf("dry run: %s", errs)
+	}
+	big := strings.Repeat("x", 1<<20+10)
+	if errs := a.code(1, big, "add", "BIG"); !strings.Contains(errs, "larger than") {
+		t.Fatalf("oversized value: %s", errs)
 	}
 }

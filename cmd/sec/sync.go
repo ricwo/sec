@@ -108,7 +108,10 @@ func connect(d paths.Dirs, target string, o syncOpts) (*syncer.Session, func() e
 		done := make(chan error, 1)
 		go func() {
 			err := syncer.Serve(dir, dir, sr, sw)
+			// Close both ends, so the client side never blocks on a server
+			// that has stopped.
 			sw.CloseWithError(err)
+			sr.CloseWithError(err)
 			done <- err
 		}()
 		sess, err := syncer.Open(d.Store, hostname(), cr, cw, cw)
@@ -228,7 +231,7 @@ func syncTarget(d paths.Dirs, target string, o syncOpts) error {
 		return err
 	}
 	rep := syncer.Classify(before, remoteBefore, round)
-	printReport(there, rep, round, o.dryRun, sess.RemoteStore == "" && init)
+	printReport(there, rep, round, o.dryRun, sess.RemoteStore == "" && (init || o.dryRun))
 	if o.dryRun {
 		if len(rep.NewConflicts) > 0 {
 			say(yellow("  would conflict: " + strings.Join(rep.NewConflicts, ", ")))
@@ -302,8 +305,14 @@ func printReport(there string, rep *syncer.Report, r *syncer.Round, dryRun, init
 	if len(rep.UnlocksOut) > 0 {
 		say("  %s unlock methods to %s: %s", green("↑"), there, strings.Join(rep.UnlocksOut, ", "))
 	}
+	if dryRun && initialized {
+		say("  %s would create the store on %s", green("+"), there)
+	}
+	for _, p := range r.Repaired {
+		say("  %s replaced a damaged copy %s", green("✓"), p)
+	}
 	for _, m := range r.Mismatch {
-		say("  %s %s differs between the two sides; store files never change, so one copy is damaged", red("!"), m)
+		say("  %s %s differs between the two sides and both copies look intact; one was altered. Compare them by hand", red("!"), m)
 	}
 	for _, rj := range r.Rejected {
 		say("  %s refused %s", red("!"), rj)

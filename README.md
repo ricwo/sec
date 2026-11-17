@@ -96,7 +96,7 @@ SLACK_TOKEN changed on 2 machines:
 ✓ in sync with my-server · 96 secrets
 ```
 
-Every change is a new, immutable version file, and a sync copies the files each side is missing. Nothing is overwritten, so a sync never loses a change, and deletions travel like any other change. A secret changed on two machines between syncs ends up with two current versions; reads use the newest and warn until you pick one with `sec resolve` (interactively, or `--keep ID`, `--split` to keep both), or `sec sync --take local|remote`. Values are compared by keyed fingerprints, so you can tell versions apart without seeing them.
+Every change is a new, immutable version file, and a sync copies the files each side is missing. Nothing is overwritten (except a damaged copy, which sync replaces with the intact one), so a sync never loses a change, and deletions travel like any other change. A secret changed on two machines between syncs ends up with two current versions; reads use the newest and warn until you pick one with `sec resolve` (interactively, or `--keep ID`, `--split` to keep both), or `sec sync --take local|remote`. Values are compared by keyed fingerprints, so you can tell versions apart without seeing them.
 
 Because files never change, a store can also live in a Syncthing or Dropbox folder: there is nothing for them to conflict on.
 
@@ -113,7 +113,10 @@ sec recipients                # the unlock methods
 sec recipients add passphrase backup
 sec recipients add keyfile    # the daemon unlocks itself at start (see below)
 sec recipients add mac-se age1se1...   # a hardware key: age-plugin-se, age-plugin-yubikey
+sec recipients rm backup      # on every machine, after sync
 ```
+
+Removing an unlock method leaves a marker authenticated with the store key, so a marker that turns up from anywhere else (say a backup folder others can write to) is ignored. sec never removes the last way in.
 
 A `keyfile` unlock method stores a key in `~/.config/sec/identity`, so the daemon unlocks without anyone typing a passphrase, which is convenient on a server that reboots. Anyone who can read that file can unlock the store; use it where that trade is acceptable.
 
@@ -144,7 +147,7 @@ sec runs as you, beside agents that run as you. Within that, it does what it can
 - **Encrypted at rest.** Values, statuses and notes are encrypted with [age](https://age-encryption.org) to a hybrid post-quantum key. Copies in backups, NAS folders and synced directories, and stealers that scan home directories for `.env` files, get ciphertext.
 - **Values stay out of transcripts.** `sec run` and `$(sec get …)` put a value straight into the command that needs it; listings, history, logs and sync reports never show one.
 - **The daemon resists inspection.** On Linux it is non-dumpable (as ssh-agent is), so other processes of the same user cannot read its memory or environment through `/proc`; on macOS it denies debuggers. Core dumps are off.
-- **Versions are authenticated.** Each version carries a MAC keyed by the store key, so a file written by someone who only knows the public key, or moved between secrets, is rejected.
+- **Versions are authenticated.** Each version carries a MAC keyed by the store key, so a file written by someone who only knows the public key, or moved between secrets, is rejected. A newest version that fails this check makes reads of that secret fail rather than fall back to an older value. While sec is locked, listings and sync reports rely on headers that cannot be checked yet.
 - **Accountability.** Every request is logged with its caller before a value leaves the daemon.
 
 It does not stop a process running as you from asking the daemon for a secret, exactly as an agent does. Attribution says which agent asked; it cannot prove it, since a process can set any environment variable and code an agent runs (including a package's install script) has the agent among its parents. A secret handed to a command with `sec run` sits in that command's environment, readable by other processes of the same user while it runs. Treat the log as evidence, and keep the secrets an agent can reach to the ones it needs.
