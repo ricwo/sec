@@ -110,16 +110,21 @@ func (k *Keys) bodyTag(name string, body []byte) string {
 	return base64.RawStdEncoding.EncodeToString(m.Sum(nil))
 }
 
-// RevocationMarker is the content of a revocation marker for label.
-func (k *Keys) RevocationMarker(label string) []byte {
+// RevocationMarker is the content of a revocation marker for the unlock file
+// with this label and content. Binding the file's hash means a marker cannot be
+// replayed against a later file that reuses the label.
+func (k *Keys) RevocationMarker(label string, file []byte) []byte {
+	sum := sha256.Sum256(file)
 	m := hmac.New(sha256.New, k.mac)
-	m.Write([]byte("sec v1 revoke\x00" + label))
-	return []byte("sec revoke v1\n" + base64.RawStdEncoding.EncodeToString(m.Sum(nil)) + "\n")
+	m.Write([]byte("sec v1 revoke\x00" + label + "\x00"))
+	m.Write(sum[:])
+	return []byte("sec revoke v1\n" + hex.EncodeToString(sum[:]) + "\n" + base64.RawStdEncoding.EncodeToString(m.Sum(nil)) + "\n")
 }
 
-// VerifyRevocation reports whether marker was written with this store's key.
-func (k *Keys) VerifyRevocation(label string, marker []byte) bool {
-	return k != nil && hmac.Equal(marker, k.RevocationMarker(label))
+// VerifyRevocation reports whether marker was written with this store's key
+// for exactly this unlock file.
+func (k *Keys) VerifyRevocation(label string, file, marker []byte) bool {
+	return k != nil && file != nil && hmac.Equal(marker, k.RevocationMarker(label, file))
 }
 
 // Seal encrypts body and returns a version file for h. It fills in h.Body.
@@ -127,17 +132,19 @@ func (k *Keys) Seal(h *Header, body Body) ([]byte, error) {
 	if !ValidName(h.Name) || !ValidID(h.ID) {
 		return nil, errors.New("bad name or id")
 	}
-	plain, err := json.Marshal(body)
+	if !printable(h.Host) || !printable(h.By) {
+		return nil, errors.New("host or author is not printable text")
+	}
+	if len(body.Value) > MaxValueSize {
+		return nil, fmt.Errorf("the value is larger than %d bytes; sec stores keys and tokens, not files", MaxValueSize)
+	}
+	plain, err := padded(body)
 	if err != nil {
 		return nil, err
 	}
 	h.Body = k.bodyTag(h.Name, plain)
 	if h.Parents == nil {
 		h.Parents = []string{}
-	}
-	line, err := json.Marshal(h)
-	if err != nil {
-		return nil, err
 	}
 	var payload bytes.Buffer
 	aw := armor.NewWriter(&payload)
@@ -155,7 +162,30 @@ func (k *Keys) Seal(h *Header, body Body) ([]byte, error) {
 		return nil, err
 	}
 	payload.WriteString("\n")
+	sum := sha256.Sum256(payload.Bytes())
+	h.Payload = hex.EncodeToString(sum[:])
+	line, err := json.Marshal(h)
+	if err != nil {
+		return nil, err
+	}
 	return encodeVersion(line, k.headerMAC(line), payload.Bytes()), nil
+}
+
+// padded encodes body, padded to a multiple of padTo bytes. The padding depends
+// only on the content, so equal bodies still encode, and tag, identically.
+func padded(body Body) ([]byte, error) {
+	body.Pad = "."
+	plain, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	if extra := (padTo - len(plain)%padTo) % padTo; extra > 0 {
+		body.Pad = strings.Repeat(".", 1+extra)
+		if plain, err = json.Marshal(body); err != nil {
+			return nil, err
+		}
+	}
+	return plain, nil
 }
 
 // Open verifies and decrypts a version file.
@@ -182,6 +212,7 @@ func (k *Keys) Open(data []byte) (*Header, *Body, error) {
 	if err := json.Unmarshal(plain, &b); err != nil {
 		return nil, nil, fmt.Errorf("bad body: %w", err)
 	}
+	b.Pad = ""
 	return &raw.Header, &b, nil
 }
 

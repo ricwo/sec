@@ -287,6 +287,8 @@ type UnlockMethod struct {
 	// against the store key (Keys.VerifyRevocation).
 	Revoked bool
 	Marker  []byte
+	// Data is the unlock file's content, empty when only a marker is left.
+	Data []byte
 }
 
 // UnlockMethods lists unlock files, including revoked ones.
@@ -320,7 +322,7 @@ func (s *Store) UnlockMethods() ([]UnlockMethod, error) {
 		}
 		seen[l] = true
 		marker, isRevoked := revoked[l]
-		out = append(out, UnlockMethod{Label: l, Path: path, Types: StanzaTypes(data), Revoked: isRevoked, Marker: marker})
+		out = append(out, UnlockMethod{Label: l, Path: path, Types: StanzaTypes(data), Revoked: isRevoked, Marker: marker, Data: data})
 	}
 	for l, marker := range revoked {
 		if !seen[l] {
@@ -348,56 +350,104 @@ func (s *Store) AddUnlock(label string, data []byte) error {
 	return WriteFileAtomic(filepath.Join(s.Dir, "unlock", label+".age"), data)
 }
 
-// RevokeUnlock removes an unlock method on every machine: it writes a marker,
-// authenticated with the store key, that sync carries everywhere, and deletes
-// the unlock file here.
+// RevokeUnlock removes an unlock method: it deletes the unlock file here and
+// leaves a marker, authenticated with the store key and bound to that exact
+// file, that sync carries to the other machines.
+//
+// This retires a way in; it does not lock out anyone who already holds the
+// store key or a copy of the unlock file. Only rotating the store key does.
 func (s *Store) RevokeUnlock(k *Keys, label string) error {
-	if err := WriteFileAtomic(filepath.Join(s.Dir, "unlock", label+".revoked"), k.RevocationMarker(label)); err != nil {
+	path := filepath.Join(s.Dir, "unlock", label+".age")
+	data, err := readSmall(path)
+	if err != nil {
 		return err
 	}
-	_, _, err := s.PruneRevoked(k)
-	return err
+	if err := WriteFileAtomic(filepath.Join(s.Dir, "unlock", label+".revoked"), k.RevocationMarker(label, data)); err != nil {
+		return err
+	}
+	return os.Remove(path)
 }
 
-// PruneRevoked deletes unlock files whose revocation marker verifies, but never
-// the last unlock method left, and deletes markers that do not verify, which
-// were not written with the store key. It returns the labels of both.
-func (s *Store) PruneRevoked(k *Keys) (pruned, forged []string, err error) {
+// PruneRevoked deletes unlock files whose removal marker verifies for exactly
+// that file, except keep: the method this machine was unlocked with is never
+// removed by a marker, so a marker cannot lock out the person using it. Markers
+// that do not verify are ignored. It returns the labels it pruned.
+func (s *Store) PruneRevoked(k *Keys, keep string) ([]string, error) {
 	ms, err := s.UnlockMethods()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	live := 0
+	var pruned []string
 	for _, m := range ms {
-		if m.Path != "" && !(m.Revoked && k.VerifyRevocation(m.Label, m.Marker)) {
-			live++
-		}
-	}
-	for _, m := range ms {
-		if !m.Revoked {
-			continue
-		}
-		if !k.VerifyRevocation(m.Label, m.Marker) {
-			if err := os.Remove(filepath.Join(s.Dir, "unlock", m.Label+".revoked")); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return pruned, forged, err
-			}
-			forged = append(forged, m.Label)
-			continue
-		}
-		if m.Path == "" {
-			continue
-		}
-		if live == 0 {
-			// Every method is revoked; keep this one rather than lock the store forever.
-			live++
+		if !m.Revoked || m.Path == "" || m.Label == keep || !k.VerifyRevocation(m.Label, m.Data, m.Marker) {
 			continue
 		}
 		if err := os.Remove(m.Path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return pruned, forged, err
+			return pruned, err
 		}
 		pruned = append(pruned, m.Label)
 	}
-	return pruned, forged, nil
+	return pruned, nil
+}
+
+// Pin is this machine's record of which store it trusts: the id and the public
+// key from sec.json as they were when the machine first used the store.
+// sec.json lives in the store directory, which may be synced or backed up
+// somewhere others can write, so after the first use the pin decides which
+// key counts as the store's key, not sec.json.
+type Pin struct {
+	Meta
+	Dir string `json:"dir"`
+}
+
+// OpenPinned opens the store in dir and applies the pin at pinPath, creating
+// the pin on first use. When sec.json disagrees with the pin, the pin wins and
+// a warning says so.
+func OpenPinned(dir, pinPath string) (*Store, string, error) {
+	abs := resolveDir(dir)
+	var pin Pin
+	pinned := false
+	if data, err := os.ReadFile(pinPath); err == nil && json.Unmarshal(data, &pin) == nil && pin.Dir == abs && pin.ID != "" {
+		pinned = true
+	}
+	st, err := Open(dir)
+	if !pinned {
+		if err != nil {
+			return nil, "", err
+		}
+		return st, "", WritePin(pinPath, dir, st.Meta)
+	}
+	if !Exists(dir) {
+		return nil, "", fmt.Errorf("%w at %s", ErrNoStore, dir)
+	}
+	m := pin.Meta
+	switch {
+	case err != nil:
+		return &Store{Dir: dir, Meta: &m}, fmt.Sprintf("sec.json in %s cannot be read; using this machine's record of the store (id %s)", dir, pin.ID), nil
+	case pin.ID != st.Meta.ID || pin.Recipient != st.Meta.Recipient:
+		return &Store{Dir: dir, Meta: &m}, fmt.Sprintf("sec.json in %s does not match this machine's record of the store (id %s); using the record. If the store was rekeyed on another machine, run `sec init --trust` here", dir, pin.ID), nil
+	}
+	return st, "", nil
+}
+
+// WritePin records m as the trusted store for dir.
+func WritePin(pinPath, dir string, m *Meta) error {
+	data, err := json.MarshalIndent(Pin{Meta: *m, Dir: resolveDir(dir)}, "", "  ")
+	if err != nil {
+		return err
+	}
+	return WriteFileAtomic(pinPath, append(data, '\n'))
+}
+
+func resolveDir(dir string) string {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		abs = dir
+	}
+	if r, err := filepath.EvalSymlinks(abs); err == nil {
+		return r
+	}
+	return filepath.Clean(abs)
 }
 
 // ParseVersion reads a version file's header without decrypting it, and checks
@@ -412,4 +462,34 @@ func ParseVersion(rel string, data []byte) (*Version, error) {
 		return nil, errors.New("header does not match the file's location")
 	}
 	return &Version{Header: raw.Header, Path: rel, Raw: data}, nil
+}
+
+// Reseal writes v again with the keys k into the store s, keeping its id,
+// parents, time, host, author and operation. It is how a store moves to a new
+// store key (sec rekey) without losing history.
+func (s *Store) Reseal(k *Keys, v *Version) error {
+	if v.Body == nil {
+		return errors.New("version not decrypted")
+	}
+	h := v.Header
+	h.Body, h.Payload = "", ""
+	data, err := k.Seal(&h, *v.Body)
+	if err != nil {
+		return err
+	}
+	return WriteFileAtomic(s.VersionPath(h.Name, h.ID), data)
+}
+
+// CreateWithID makes a new store like Create, with a given id.
+func CreateWithID(dir, recipient, id string) (*Store, error) {
+	st, err := Create(dir, recipient)
+	if err != nil {
+		return nil, err
+	}
+	st.Meta.ID = id
+	data, err := json.MarshalIndent(st.Meta, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return st, WriteFileAtomic(filepath.Join(dir, "sec.json"), append(data, '\n'))
 }

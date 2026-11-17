@@ -72,6 +72,8 @@ func Classify(before map[string][]*store.Version, remoteFiles map[string]string,
 	}
 	kind := func(existed bool, e *store.Entry) string {
 		switch {
+		case e == nil:
+			return ""
 		case e.Conflict:
 			return ""
 		case e.Deleted() && existed:
@@ -84,8 +86,11 @@ func Classify(before map[string][]*store.Version, remoteFiles map[string]string,
 		return "added"
 	}
 	for n := range inNames {
-		b := beforeEntries[n]
-		if k := kind(b != nil && !b.Deleted(), after[n]); k != "" {
+		b, a := beforeEntries[n], after[n]
+		if b != nil && a != nil && !b.Conflict && !a.Conflict && outcome(b.Current) == outcome(a.Current) {
+			continue // the same value arrived from elsewhere: nothing changed here
+		}
+		if k := kind(b != nil && !b.Deleted(), a); k != "" {
 			rep.In = append(rep.In, Change{n, k})
 		}
 	}
@@ -125,4 +130,14 @@ func contains(l []string, s string) bool {
 		}
 	}
 	return false
+}
+
+func outcome(v *store.Version) string {
+	if v == nil {
+		return ""
+	}
+	if v.Op == store.OpDelete {
+		return "delete"
+	}
+	return "set:" + v.Header.Body
 }

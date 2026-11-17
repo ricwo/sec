@@ -12,6 +12,7 @@ import (
 	"github.com/ricwo/sec/internal/client"
 	"github.com/ricwo/sec/internal/paths"
 	"github.com/ricwo/sec/internal/proto"
+	"github.com/ricwo/sec/internal/store"
 )
 
 func cmdLs(d paths.Dirs, args []string) error {
@@ -19,12 +20,9 @@ func cmdLs(d paths.Dirs, args []string) error {
 	if err != nil {
 		return err
 	}
-	if len(p.pos) > 1 {
-		return errors.New("usage: sec ls [-l] [--json] [PATTERN]")
-	}
 	req := &proto.Request{Op: proto.OpList, Long: p.has("long")}
-	if len(p.pos) == 1 {
-		req.Pattern = p.pos[0]
+	if len(p.pos) > 0 {
+		req.Pattern = p.pos[0] // like the original sec, extra words are ignored
 	}
 	resp, err := client.Do(d, req)
 	if err != nil {
@@ -49,14 +47,15 @@ func cmdLs(d paths.Dirs, args []string) error {
 		if !p.has("long") {
 			note, _, _ = strings.Cut(note, " | ")
 		}
+		note = sanitize(note)
 		if it.Conflict {
 			note = paint(stdoutTTY, "33", "conflict (sec resolve "+it.Name+")") + "  " + note
 		}
-		status := it.Status
+		status := sanitize(it.Status)
 		if status == "" {
 			status = "-"
 		}
-		section := it.Section
+		section := sanitize(it.Section)
 		if len(section) > 16 {
 			section = section[:16]
 		}
@@ -98,23 +97,57 @@ func cmdRun(d paths.Dirs, args []string) error {
 	if err != nil {
 		return err
 	}
-	if !p.hasRest || len(p.pos) == 0 {
+	if !p.hasRest {
 		return errors.New("usage: sec run SPEC [SPEC...] -- CMD [ARGS]")
 	}
 	if len(p.rest) == 0 {
 		return errors.New("no command after --")
 	}
-	resp, err := client.Do(d, valueRequest(proto.OpRun, p.pos, p.str("reason")))
-	if err != nil {
-		return err
+	targets := map[string]bool{}
+	for _, spec := range p.pos {
+		t, _, _ := strings.Cut(spec, "=")
+		if targets[t] {
+			return fmt.Errorf("%s is set twice", t)
+		}
+		targets[t] = true
 	}
-	warnAll(resp.Warnings)
-	env := mergeEnv(os.Environ(), resp.Values)
+	var values []proto.KV
+	if len(p.pos) > 0 {
+		resp, err := client.Do(d, valueRequest(proto.OpRun, p.pos, p.str("reason")))
+		if err != nil {
+			return err
+		}
+		if err := checkTargets(p.pos, resp.Values); err != nil {
+			return err
+		}
+		warnAll(resp.Warnings)
+		values = resp.Values
+	}
+	env := mergeEnv(os.Environ(), values)
 	path, err := exec.LookPath(p.rest[0])
 	if err != nil {
 		return &exitError{msg: err.Error(), code: 127}
 	}
 	return syscall.Exec(path, p.rest, env)
+}
+
+// checkTargets makes sure the daemon answered with exactly the variables asked
+// for: names that end up in a shell (through `sec env`) must not come from it.
+func checkTargets(specs []string, values []proto.KV) error {
+	want := map[string]bool{}
+	for _, s := range specs {
+		t, _, _ := strings.Cut(s, "=")
+		want[t] = true
+	}
+	if len(values) != len(want) {
+		return errors.New("the daemon's answer does not match the request")
+	}
+	for _, kv := range values {
+		if !want[kv.Target] || !store.ValidName(kv.Target) {
+			return errors.New("the daemon's answer does not match the request")
+		}
+	}
+	return nil
 }
 
 // mergeEnv sets the values in env, replacing variables of the same name: with a
@@ -146,6 +179,9 @@ func cmdEnv(d paths.Dirs, args []string) error {
 	}
 	resp, err := client.Do(d, valueRequest(proto.OpEnv, p.pos, p.str("reason")))
 	if err != nil {
+		return err
+	}
+	if err := checkTargets(p.pos, resp.Values); err != nil {
 		return err
 	}
 	warnAll(resp.Warnings)

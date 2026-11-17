@@ -4,6 +4,7 @@ package procinfo
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -68,6 +69,35 @@ func Inspect(pid int, envKeys []string) Proc {
 		}
 	}
 	return p
+}
+
+// CwdIsClaimed is false where Inspect reads the working directory itself.
+const CwdIsClaimed = false
+
+// StartTime returns when pid started (clock ticks since boot), or 0.
+func StartTime(pid int) uint64 {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return 0
+	}
+	s := string(b)
+	i := strings.LastIndexByte(s, ')')
+	if i < 0 || i+2 > len(s) {
+		return 0
+	}
+	f := strings.Fields(s[i+2:])
+	if len(f) <= 19 {
+		return 0
+	}
+	t, _ := strconv.ParseUint(f[19], 10, 64)
+	return t
+}
+
+// Hardened reports whether pid hides its memory and environment from other
+// processes of the same user, as a sec daemon does.
+func Hardened(pid int) bool {
+	_, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid))
+	return errors.Is(err, os.ErrPermission)
 }
 
 // Harden stops other processes of the same user from attaching to this one or

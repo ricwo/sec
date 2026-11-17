@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -223,39 +224,104 @@ func TestUnlockMethods(t *testing.T) {
 			t.Fatalf("revoked file kept: %+v", m)
 		}
 	}
-	// The last way in is never removed.
-	if err := s.RevokeUnlock(k, "passphrase"); err != nil {
-		t.Fatal(err)
-	}
-	ms, _ = s.UnlockMethods()
-	for _, m := range ms {
-		if m.Label == "passphrase" && m.Path == "" {
-			t.Fatal("last unlock method removed")
-		}
-	}
 	if err := s.AddUnlock("backup", data); err == nil {
 		t.Fatal("revoked label reused")
 	}
 }
 
-func TestForgedRevocationIgnored(t *testing.T) {
+func TestRemovalMarkers(t *testing.T) {
 	s, k, id := newStore(t)
 	pass, _ := age.NewScryptRecipient("x")
 	pass.SetWorkFactor(10)
 	data, _ := WrapIdentity(id, pass)
+	other, _ := WrapIdentity(id, pass) // same key, different file
 	s.AddUnlock("a", data)
 	s.AddUnlock("b", data)
-	// Anyone who can write to a synced folder can drop a marker.
+	// A marker without the store key is ignored.
 	os.WriteFile(filepath.Join(s.Dir, "unlock", "a.revoked"), nil, 0o600)
-	pruned, forged, err := s.PruneRevoked(k)
-	if err != nil || len(pruned) != 0 || len(forged) != 1 {
-		t.Fatalf("pruned %v forged %v err %v", pruned, forged, err)
+	if pruned, err := s.PruneRevoked(k, ""); err != nil || len(pruned) != 0 {
+		t.Fatalf("forged marker pruned %v (%v)", pruned, err)
 	}
-	if _, err := os.Stat(filepath.Join(s.Dir, "unlock", "a.age")); err != nil {
-		t.Fatal("a forged marker removed an unlock method")
+	// A real marker for another file with the same label is ignored too.
+	os.WriteFile(filepath.Join(s.Dir, "unlock", "a.revoked"), k.RevocationMarker("a", other), 0o600)
+	if pruned, _ := s.PruneRevoked(k, ""); len(pruned) != 0 {
+		t.Fatal("a marker for a different file pruned this one")
 	}
-	if _, err := os.Stat(filepath.Join(s.Dir, "unlock", "a.revoked")); !os.IsNotExist(err) {
-		t.Fatal("forged marker kept")
+	// The right marker prunes, except for the method in use.
+	os.WriteFile(filepath.Join(s.Dir, "unlock", "a.revoked"), k.RevocationMarker("a", data), 0o600)
+	if pruned, _ := s.PruneRevoked(k, "a"); len(pruned) != 0 {
+		t.Fatal("pruned the method this machine unlocked with")
+	}
+	if pruned, _ := s.PruneRevoked(k, "b"); len(pruned) != 1 {
+		t.Fatal("a valid marker did not prune")
+	}
+}
+
+func TestPinWins(t *testing.T) {
+	s, k, id := newStore(t)
+	pin := filepath.Join(t.TempDir(), "store.json")
+	st, warning, err := OpenPinned(s.Dir, pin)
+	if err != nil || warning != "" || st.Meta.ID != s.Meta.ID {
+		t.Fatalf("first use: %v %q", err, warning)
+	}
+	// Someone rewrites sec.json to point at their own key.
+	_, evil, _ := GenerateIdentity()
+	m := *s.Meta
+	m.Recipient = evil
+	b, _ := json.Marshal(m)
+	os.WriteFile(filepath.Join(s.Dir, "sec.json"), b, 0o600)
+	st, warning, err = OpenPinned(s.Dir, pin)
+	if err != nil || warning == "" || st.Meta.Recipient != s.Meta.Recipient {
+		t.Fatalf("pin did not win: %v %q", err, warning)
+	}
+	if _, err := NewKeys(st.Meta, id); err != nil {
+		t.Fatal("the real key no longer unlocks")
+	}
+	_ = k
+}
+
+func TestPaddingHidesLength(t *testing.T) {
+	s, k, _ := newStore(t)
+	a, _ := s.Write(k, "A", nil, OpSet, "h", "", Body{Value: "short"})
+	b, _ := s.Write(k, "B", nil, OpSet, "h", "", Body{Value: strings.Repeat("x", 100)})
+	ra, _ := parseVersion(a.Raw)
+	rb, _ := parseVersion(b.Raw)
+	if len(ra.Payload) != len(rb.Payload) {
+		t.Fatalf("encrypted sizes differ: %d vs %d", len(ra.Payload), len(rb.Payload))
+	}
+	h, body, err := k.Open(a.Raw)
+	if err != nil || body.Pad != "" || body.Value != "short" || h.Name != "A" {
+		t.Fatalf("open: %v %+v", err, body)
+	}
+}
+
+func TestPayloadDamageDetectedWithoutKey(t *testing.T) {
+	s, k, _ := newStore(t)
+	v, _ := s.Write(k, "A", nil, OpSet, "h", "", Body{Value: "x"})
+	bad := append([]byte{}, v.Raw...)
+	bad[len(bad)-40] ^= 1
+	if _, err := ParseVersion(filepath.ToSlash(filepath.Join("keys", "A", v.ID+".sec")), bad); err == nil {
+		t.Fatal("payload damage not noticed")
+	}
+}
+
+func TestHeaderTextValidated(t *testing.T) {
+	s, k, _ := newStore(t)
+	if _, err := s.Write(k, "A", nil, OpSet, "evil\x1b]0;x\x07", "", Body{Value: "x"}); err == nil {
+		t.Fatal("control characters in host accepted")
+	}
+}
+
+func TestIdenticalTwinsDoNotReturn(t *testing.T) {
+	s, k, _ := newStore(t)
+	v1, _ := s.Write(k, "X", nil, OpSet, "a", "", Body{Value: "0"})
+	// A and B make the same change; C later builds on A's copy.
+	ta, _ := s.Write(k, "X", []string{v1.ID}, OpSet, "a", "", Body{Value: "1"})
+	s.Write(k, "X", []string{v1.ID}, OpSet, "b", "", Body{Value: "1"})
+	s.Write(k, "X", []string{ta.ID}, OpSet, "c", "", Body{Value: "2"})
+	e := scan(t, s, k)["X"]
+	if e.Conflict || e.Current.Body.Value != "2" {
+		t.Fatalf("twin came back: conflict=%v value=%q", e.Conflict, e.Current.Body.Value)
 	}
 }
 

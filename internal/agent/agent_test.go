@@ -35,14 +35,19 @@ func TestClaimWithoutAgentProcessIsUnverified(t *testing.T) {
 		t.Fatalf("got %+v", got)
 	}
 	// A claude process with a different pid than claimed does not verify either.
-	got = Detect(env, []procinfo.Proc{{PID: 300, Comm: "claude"}})
+	got = Detect(env, []procinfo.Proc{{PID: 300, Comm: "claude", Exe: "/usr/bin/claude"}})
 	if got.Verified {
 		t.Fatal("verified against the wrong pid")
+	}
+	// Nor does a process that only calls itself claude.
+	got = Detect(env, []procinfo.Proc{{PID: 100, Comm: "claude", Exe: "/usr/bin/bash"}})
+	if got.Verified {
+		t.Fatal("verified by process name alone")
 	}
 }
 
 func TestCodexAndPi(t *testing.T) {
-	got := Detect(map[string]string{"CODEX_THREAD_ID": "t1"}, []procinfo.Proc{{PID: 5, Comm: "codex"}})
+	got := Detect(map[string]string{"CODEX_THREAD_ID": "t1"}, []procinfo.Proc{{PID: 5, Comm: "codex", Exe: "/usr/local/bin/codex"}})
 	if got.Name != "codex" || got.Session != "t1" || !got.Verified {
 		t.Fatalf("codex: %+v", got)
 	}

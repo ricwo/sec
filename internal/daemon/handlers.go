@@ -21,27 +21,36 @@ var handlers map[string]handler
 
 func init() {
 	handlers = map[string]handler{
-		proto.OpStatus:      {false, (*Server).status},
-		proto.OpUnlock:      {true, (*Server).handleUnlock},
-		proto.OpLock:        {true, (*Server).handleLock},
-		proto.OpList:        {true, (*Server).list},
-		proto.OpGet:         {true, (*Server).values},
-		proto.OpRun:         {true, (*Server).values},
-		proto.OpEnv:         {true, (*Server).values},
-		proto.OpAdd:         {true, (*Server).put},
-		proto.OpEdit:        {true, (*Server).put},
-		proto.OpRemove:      {true, (*Server).put},
-		proto.OpHistory:     {true, (*Server).history},
-		proto.OpConflicts:   {true, (*Server).conflicts},
-		proto.OpResolve:     {true, (*Server).resolve},
-		proto.OpImport:      {true, (*Server).importEntries},
-		proto.OpFingerprint: {true, (*Server).fingerprint},
-		proto.OpShutdown:    {true, (*Server).shutdown},
+		proto.OpStatus:    {false, (*Server).status},
+		proto.OpUnlock:    {true, (*Server).handleUnlock},
+		proto.OpLock:      {true, (*Server).handleLock},
+		proto.OpList:      {true, (*Server).list},
+		proto.OpGet:       {true, (*Server).values},
+		proto.OpRun:       {true, (*Server).values},
+		proto.OpEnv:       {true, (*Server).values},
+		proto.OpAdd:       {true, (*Server).put},
+		proto.OpEdit:      {true, (*Server).put},
+		proto.OpRemove:    {true, (*Server).put},
+		proto.OpHistory:   {true, (*Server).history},
+		proto.OpConflicts: {true, (*Server).conflicts},
+		proto.OpResolve:   {true, (*Server).resolve},
+		proto.OpImport:    {true, (*Server).importEntries},
+		proto.OpMatch:     {true, (*Server).match},
+		proto.OpShutdown:  {true, (*Server).shutdown},
 	}
 }
 
 // Statuses whose values are kept for the record but never handed out.
 var refused = map[string]bool{"INACTIVE": true, "REVOKED": true, "EXPIRED": true}
+
+// isRefused reports whether a status forbids handing the value out. Statuses
+// are free text ("INACTIVE (401)", "revoked: leaked"); the first word decides.
+func isRefused(status string) bool {
+	f := strings.FieldsFunc(strings.ToUpper(status), func(r rune) bool {
+		return !(r >= 'A' && r <= 'Z')
+	})
+	return len(f) > 0 && refused[f[0]]
+}
 
 const lockedMsg = "sec is locked. Unlock it in a terminal with `sec unlock` (an agent should ask its user to do this)"
 
@@ -75,13 +84,13 @@ func (s *Server) handleUnlock(req *proto.Request, c *caller) *proto.Response {
 	var ttl time.Duration
 	if req.TTL != "" {
 		d, err := time.ParseDuration(req.TTL)
-		if err != nil || d < 0 {
-			return fail(proto.CodeError, "bad --ttl %q: use a duration such as 8h or 30m", req.TTL)
+		if err != nil || d <= 0 {
+			return fail(proto.CodeError, "bad --ttl %q: use a positive duration such as 8h or 30m", req.TTL)
 		}
 		ttl = d
 	}
 	ev := c.event(proto.OpUnlock)
-	if err := s.unlock(req.Identity, ttl); err != nil {
+	if err := s.unlock(req.Identity, req.Method, ttl); err != nil {
 		ev.Outcome, ev.Detail = audit.Denied, err.Error()
 		s.record(req, []audit.Event{ev})
 		return fail(proto.CodeError, "unlock: %v", err)
@@ -89,6 +98,13 @@ func (s *Server) handleUnlock(req *proto.Request, c *caller) *proto.Response {
 	ev.Outcome = audit.OK
 	if ttl > 0 {
 		ev.Detail = "for " + ttl.String()
+	}
+	if req.Method != "" {
+		ev.Detail = strings.TrimSpace("with " + req.Method + " " + ev.Detail)
+	}
+	s.redactExtra = []nameValue{{"store_key", req.Identity}}
+	for _, v := range req.Redact {
+		s.redactExtra = append(s.redactExtra, nameValue{"passphrase", v})
 	}
 	if err := s.record(req, []audit.Event{ev}); err != nil {
 		s.lockLocked()
@@ -225,8 +241,12 @@ func (s *Server) values(req *proto.Request, c *caller) *proto.Response {
 	if len(req.Specs) == 0 {
 		return fail(proto.CodeError, "no secrets named")
 	}
+	if len(req.Specs) > 100 {
+		return fail(proto.CodeError, "too many secrets in one request")
+	}
 	type want struct{ target, name string }
 	var wants []want
+	targets := map[string]bool{}
 	for _, spec := range req.Specs {
 		target, name, ok := strings.Cut(spec, "=")
 		if !ok {
@@ -235,7 +255,17 @@ func (s *Server) values(req *proto.Request, c *caller) *proto.Response {
 		if !store.ValidName(name) || !store.ValidName(target) {
 			return fail(proto.CodeError, "%q is not a NAME or TARGET=NAME", spec)
 		}
+		if targets[target] {
+			return fail(proto.CodeError, "%s is asked for twice", target)
+		}
+		targets[target] = true
 		wants = append(wants, want{target, name})
+	}
+	if c.unknown {
+		ev := c.event(req.Op)
+		ev.Outcome, ev.Detail = audit.Denied, "the caller could not be inspected"
+		s.record(req, []audit.Event{ev})
+		return fail(proto.CodeError, "sec cannot identify the process asking (it exited, or hides from inspection), so nothing is handed out")
 	}
 	if s.keys == nil {
 		var evs []audit.Event
@@ -273,7 +303,7 @@ func (s *Server) values(req *proto.Request, c *caller) *proto.Response {
 			if failure == nil {
 				failure = fail(proto.CodeError, "%s could not be decrypted; see `sec status`", w.name)
 			}
-		case refused[e.Current.Body.Status]:
+		case isRefused(e.Current.Body.Status):
 			ev.Outcome, ev.Detail, ev.Version = audit.Denied, "status "+e.Current.Body.Status, e.Current.ID
 			if failure == nil {
 				failure = fail(proto.CodeRefused, "%s is %s, so sec will not hand it out. `sec history %s` shows what happened; `sec edit %s --status ACTIVE` re-enables it", w.name, e.Current.Body.Status, w.name, w.name)
@@ -320,10 +350,16 @@ func (s *Server) put(req *proto.Request, c *caller) *proto.Response {
 	if !store.ValidName(name) {
 		return fail(proto.CodeError, "%q is not a valid name: use letters, digits and _, starting with a letter or _", name)
 	}
+	if why := s.damaged(name); why != "" {
+		return fail(proto.CodeError, "%s", why)
+	}
 	cur := s.entries[name]
 	var parents []string
 	if cur != nil {
 		parents = cur.HeadIDs()
+		if cur.Conflict && (req.Op != proto.OpAdd || req.Replace) {
+			return fail(proto.CodeError, "%s was changed on two machines. Settle that first with `sec resolve %s`", name, name)
+		}
 	}
 	exists := cur != nil && !cur.Deleted()
 	var body store.Body
@@ -340,7 +376,10 @@ func (s *Server) put(req *proto.Request, c *caller) *proto.Response {
 			return fail(proto.CodeError, "%s exists. Use --replace to change its value, or pick a new name such as %s__2", name, name)
 		}
 		body.Value = *req.Value
-		if exists && cur.Current.Body != nil {
+		if exists {
+			if cur.Current.Body == nil {
+				return fail(proto.CodeError, "%s cannot be read; see `sec status`", name)
+			}
 			body.Section, body.Note = cur.Current.Body.Section, cur.Current.Body.Note
 			auditOp = "replace"
 		} else {
@@ -351,8 +390,8 @@ func (s *Server) put(req *proto.Request, c *caller) *proto.Response {
 		if !exists {
 			return fail(proto.CodeNotFound, "%s not found%s", name, s.suggest(name))
 		}
-		if cur.Conflict {
-			return fail(proto.CodeError, "%s was changed on two machines. Settle that first with `sec resolve %s`", name, name)
+		if cur.Current.Body == nil {
+			return fail(proto.CodeError, "%s cannot be read; see `sec status`", name)
 		}
 		body = *cur.Current.Body
 	case proto.OpRemove:
@@ -391,7 +430,11 @@ func (s *Server) put(req *proto.Request, c *caller) *proto.Response {
 		return fail(proto.CodeError, "%s was written but the audit log failed: %v", name, err)
 	}
 	s.refresh()
-	return &proto.Response{OK: true, Version: v.ID}
+	msg := "added"
+	if exists {
+		msg = "updated"
+	}
+	return &proto.Response{OK: true, Version: v.ID, Message: msg}
 }
 
 // caseTwin returns an existing name (current or deleted) that equals name
@@ -494,6 +537,24 @@ func (s *Server) resolve(req *proto.Request, c *caller) *proto.Response {
 		return &proto.Response{OK: true, Message: req.Name + " has no conflict"}
 	}
 	distinct := e.DistinctHeads()
+	if len(req.Heads) > 0 {
+		now := map[string]bool{}
+		for _, h := range distinct {
+			now[h.ID] = true
+		}
+		same := len(req.Heads) == len(distinct)
+		for _, id := range req.Heads {
+			same = same && now[id]
+		}
+		if !same {
+			return fail(proto.CodeError, "%s changed since its versions were shown (another change arrived). Look again with `sec conflicts`", req.Name)
+		}
+	}
+	for _, h := range distinct {
+		if h.Body == nil {
+			return fail(proto.CodeError, "a version of %s cannot be read; see `sec status`", req.Name)
+		}
+	}
 	keep := distinct[0]
 	if req.Keep != "" && req.Keep != "newest" {
 		keep = nil
@@ -518,7 +579,7 @@ func (s *Server) resolve(req *proto.Request, c *caller) *proto.Response {
 			taken[strings.ToLower(n)] = true
 		}
 		for _, h := range distinct {
-			if h == keep || h.Op != store.OpSet {
+			if h == keep || h.Op != store.OpSet || h.Body == nil {
 				continue
 			}
 			n := 2
@@ -575,6 +636,7 @@ func (s *Server) importEntries(req *proto.Request, c *caller) *proto.Response {
 	res := &proto.ImportResult{}
 	var evs []audit.Event
 	by := c.agent.Label()
+	batch := map[string]string{}
 	for _, in := range req.Entries {
 		if !store.ValidName(in.Name) {
 			return fail(proto.CodeError, "%q is not a valid name", in.Name)
@@ -582,9 +644,16 @@ func (s *Server) importEntries(req *proto.Request, c *caller) *proto.Response {
 		if other := s.caseTwin(in.Name); other != "" {
 			return fail(proto.CodeError, "%s differs from the existing %s only in case, which some filesystems cannot keep apart; rename one first", in.Name, other)
 		}
+		if other, ok := batch[strings.ToLower(in.Name)]; ok && other != in.Name {
+			return fail(proto.CodeError, "%s and %s differ only in case, which some filesystems cannot keep apart; rename one first", other, in.Name)
+		}
+		batch[strings.ToLower(in.Name)] = in.Name
 	}
 	for _, in := range req.Entries {
 		body := store.Body{Value: in.Value, Status: in.Status, Note: in.Note, Section: in.Section}
+		if why := s.damaged(in.Name); why != "" {
+			return fail(proto.CodeError, "%s", why)
+		}
 		e := s.entries[in.Name]
 		var parents []string
 		if e != nil {
@@ -630,18 +699,43 @@ func (s *Server) importEntries(req *proto.Request, c *caller) *proto.Response {
 	return &proto.Response{OK: true, Import: res}
 }
 
-func (s *Server) fingerprint(req *proto.Request, c *caller) *proto.Response {
+// match finds the logged requests that handed out or stored a value, such as a
+// key found where it should not be. Matching happens here, so no fingerprint
+// leaves the daemon; it is slow on purpose and refuses short values, so it
+// cannot be used to guess secrets.
+func (s *Server) match(req *proto.Request, c *caller) *proto.Response {
 	if s.keys == nil {
 		return fail(proto.CodeLocked, lockedMsg)
 	}
-	ev := c.event(proto.OpFingerprint)
-	ev.Outcome = audit.OK
+	if req.Value == nil || len(*req.Value) < 8 {
+		return fail(proto.CodeError, "give the whole value (8 characters or more)")
+	}
+	if wait := time.Until(s.lastMatch.Add(time.Second)); wait > 0 {
+		time.Sleep(wait)
+	}
+	s.lastMatch = time.Now()
+	fp := s.keys.Fingerprint(*req.Value)
+	evs, err := s.log.Query(audit.Filter{ValueFP: fp})
+	if err != nil {
+		return fail(proto.CodeError, "reading the audit log: %v", err)
+	}
+	var out []proto.Match
+	keys := map[string]bool{}
+	for _, e := range evs {
+		out = append(out, proto.Match{Seq: e.Seq, Time: e.Time, Op: e.Op, Key: e.Key, Agent: e.Agent, Session: e.Session, Cwd: e.Cwd})
+		keys[e.Key] = true
+	}
+	ev := c.event(proto.OpMatch)
+	ev.Outcome, ev.ValueFP = audit.OK, fp
+	var names []string
+	for k := range keys {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	ev.Detail = fmt.Sprintf("%d matching requests", len(out))
+	ev.Key = strings.Join(names, ",")
 	if err := s.record(req, []audit.Event{ev}); err != nil {
 		return fail(proto.CodeError, "audit log unavailable: %v", err)
 	}
-	v := ""
-	if req.Value != nil {
-		v = *req.Value
-	}
-	return &proto.Response{OK: true, FP: s.keys.Fingerprint(v)}
+	return &proto.Response{OK: true, Matches: out}
 }

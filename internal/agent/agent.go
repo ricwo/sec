@@ -123,6 +123,16 @@ func Detect(env map[string]string, parents []procinfo.Proc) Info {
 		}
 		return info
 	}
+	// No claim in the environment (it may be unreadable): a known agent among
+	// the parents still names one, without a session.
+	for _, r := range rules {
+		for _, p := range parents {
+			if isProc(p, r.procs) {
+				info.Name, info.PID, info.Verified = r.name, p.PID, true
+				return info
+			}
+		}
+	}
 	if a := strings.TrimSpace(env["AI_AGENT"]); a != "" {
 		if len(a) > 40 {
 			a = a[:40]
@@ -132,10 +142,16 @@ func Detect(env map[string]string, parents []procinfo.Proc) Info {
 	return info
 }
 
+// isProc reports whether p runs one of the named agents. It goes by the
+// executable the kernel reports, never the process name, which any program
+// can choose (a symlink named "claude" to a shell, say).
 func isProc(p procinfo.Proc, names []string) bool {
+	if p.Exe == "" {
+		return false
+	}
 	exe := filepath.Base(strings.TrimSuffix(p.Exe, " (deleted)"))
 	for _, n := range names {
-		if p.Comm == n || exe == n || strings.HasPrefix(exe, n+"-") || strings.HasPrefix(p.Comm, n+"-") {
+		if exe == n || strings.HasPrefix(exe, n+"-") {
 			return true
 		}
 		// Claude Code installs versioned binaries (…/claude/versions/2.1.326),

@@ -1,9 +1,11 @@
 package daemon
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -19,20 +21,28 @@ import (
 // caller is everything the daemon knows about who sent a request.
 type caller struct {
 	pid, uid int
-	proc     procinfo.Proc
-	parents  []procinfo.Proc
-	command  string // what the parent process was running, usually the agent's shell command
-	agent    agent.Info
-	repo     string
-	branch   string
-	reason   string
+	// unknown is set when the caller could not be inspected: it exited, its
+	// pid was reused, or it made itself unreadable. Values are not handed to
+	// a caller nobody can identify.
+	unknown    bool
+	proc       procinfo.Proc
+	parents    []procinfo.Proc
+	command    string // what the parent process was running, usually the agent's shell command
+	claimedCwd string
+	agent      agent.Info
+	repo       string
+	branch     string
+	reason     string
 }
 
-func inspectCaller(pid, uid int, claimedCwd, reason string) *caller {
+func inspectCaller(pid, uid int, started uint64, claimedCwd, reason string) *caller {
 	c := &caller{pid: pid, uid: uid, reason: reason}
 	c.proc = procinfo.Inspect(pid, agent.EnvKeys)
-	if c.proc.Cwd == "" && filepath.IsAbs(claimedCwd) {
-		c.proc.Cwd = claimedCwd
+	c.unknown = c.proc.Exe == "" || started == 0 || c.proc.Start != started || procinfo.StartTime(pid) != started
+	if c.proc.Cwd == "" && filepath.IsAbs(claimedCwd) && procinfo.CwdIsClaimed {
+		// Where the OS does not tell (macOS), the caller's own word is used,
+		// marked as such. Repository and branch are never derived from it.
+		c.claimedCwd = claimedCwd
 	}
 	c.parents = procinfo.Ancestry(pid, 16)
 	if c.proc.PPID > 0 {
@@ -81,7 +91,7 @@ func (c *caller) event(op string) audit.Event {
 		PeerUID:      c.uid,
 		PeerStart:    c.proc.Start,
 		Exe:          c.proc.Exe,
-		Cwd:          c.proc.Cwd,
+		Cwd:          cwdField(c),
 		Argv:         argv,
 		Parent:       c.command,
 		Ancestry:     string(ancJSON),
@@ -95,6 +105,13 @@ func (c *caller) event(op string) audit.Event {
 		Pane:         c.agent.Pane,
 		Env:          envJSON,
 	}
+}
+
+func cwdField(c *caller) string {
+	if c.proc.Cwd == "" && c.claimedCwd != "" {
+		return "(claimed) " + c.claimedCwd
+	}
+	return c.proc.Cwd
 }
 
 var shells = map[string]bool{"sh": true, "bash": true, "zsh": true, "dash": true, "fish": true, "ksh": true}
@@ -145,14 +162,47 @@ type nameValue struct{ name, value string }
 
 func newRedactor(values []nameValue) *redactor {
 	r := &redactor{}
-	for _, nv := range values {
-		if len(nv.value) >= 6 {
-			r.values = append(r.values, nv)
+	seen := map[string]bool{}
+	add := func(name, v string) {
+		if len(v) >= 4 && !seen[v] {
+			seen[v] = true
+			r.values = append(r.values, nameValue{name, v})
 		}
+	}
+	for _, nv := range values {
+		add(nv.name, nv.value)
+		// The forms a value takes when a tool quotes or encodes it.
+		if b, err := json.Marshal(nv.value); err == nil {
+			add(nv.name, string(b[1:len(b)-1]))
+		}
+		add(nv.name, url.QueryEscape(nv.value))
+		add(nv.name, url.PathEscape(nv.value))
+		add(nv.name, base64.StdEncoding.EncodeToString([]byte(nv.value)))
+		add(nv.name, base64.RawStdEncoding.EncodeToString([]byte(nv.value)))
+		add(nv.name, base64.URLEncoding.EncodeToString([]byte(nv.value)))
+		add(nv.name, base64.RawURLEncoding.EncodeToString([]byte(nv.value)))
 	}
 	// Longest first, so a value containing another is replaced whole.
 	sort.Slice(r.values, func(i, j int) bool { return len(r.values[i].value) > len(r.values[j].value) })
 	return r
+}
+
+// applyJSONList redacts each element of a JSON list of strings (an argv)
+// before it is encoded again, so escaping cannot hide a value.
+func (r *redactor) applyJSONList(s string, max int) string {
+	var list []string
+	if s == "" || json.Unmarshal([]byte(s), &list) != nil {
+		return r.apply(s, max)
+	}
+	for i := range list {
+		list[i] = r.apply(list[i], 0)
+	}
+	b, _ := json.Marshal(list)
+	out := string(b)
+	if max > 0 && len(out) > max {
+		out = out[:max] + "…"
+	}
+	return out
 }
 
 var placeholder = regexp.MustCompile(`\x00([A-Za-z0-9_]+)\x00`)

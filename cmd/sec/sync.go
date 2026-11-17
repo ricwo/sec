@@ -30,12 +30,15 @@ type syncOpts struct {
 
 func cmdSync(d paths.Dirs, args []string) error {
 	p, err := parseArgs(args, flag{long: "dry-run", short: "n"}, flag{long: "take", value: true}, flag{long: "init"},
-		flag{long: "serve"}, flag{long: "remote-sec", value: true})
+		flag{long: "serve"}, flag{long: "remote-sec", value: true}, flag{long: "force"})
 	if err != nil {
 		return err
 	}
 	if p.has("serve") {
-		return syncer.Serve(d.Store, hostname(), os.Stdin, os.Stdout)
+		return syncer.Serve(d.Store, hostname(), machineID(d), os.Stdin, os.Stdout)
+	}
+	if p.has("force") {
+		return errors.New("--force is gone: sync never overwrites anything, so there is nothing to force. Changes made on both machines show up as conflicts to settle")
 	}
 	o := syncOpts{dryRun: p.has("dry-run"), init: p.has("init"), remoteSec: strOr(p.str("remote-sec"), os.Getenv("SEC_REMOTE_SEC"))}
 	if t := p.str("take"); t != nil {
@@ -54,20 +57,42 @@ func cmdSync(d paths.Dirs, args []string) error {
 	if !store.Exists(d.Store) {
 		return fmt.Errorf("no store here yet. Copy one with `sec init --from %s`", targets[0])
 	}
-	var failed []string
+	code := 0
 	for i, t := range targets {
 		if i > 0 {
 			say("")
 		}
-		if err := syncTarget(d, t, o); err != nil {
-			say("%s %s: %v", red("✗"), t, err)
-			failed = append(failed, t)
+		err := syncTarget(d, t, o)
+		var ee *exitError
+		switch {
+		case err == nil:
+		case errors.As(err, &ee) && ee.msg == "":
+			code = max(code, ee.code)
+		default:
+			say("%s %s: %s", red("✗"), sanitize(t), sanitize(err.Error()))
+			code = max(code, 1)
 		}
 	}
-	if len(failed) > 0 {
-		return &exitError{code: 1, msg: ""}
+	if code != 0 {
+		return &exitError{code: code}
 	}
 	return nil
+}
+
+// Exit code of a sync that worked but left conflicts to settle.
+const codeConflicts = 4
+
+// machineID is a random id for this machine, kept in its state directory, so a
+// sync can tell when it reached this same machine under another name.
+func machineID(d paths.Dirs) string {
+	if b, err := os.ReadFile(d.MachineIDFile()); err == nil && len(strings.TrimSpace(string(b))) == 32 {
+		return strings.TrimSpace(string(b))
+	}
+	id := strings.ReplaceAll(store.NewID(), "-", "")
+	if os.MkdirAll(d.State, 0o700) == nil {
+		store.WriteFileAtomic(d.MachineIDFile(), []byte(id+"\n"))
+	}
+	return id
 }
 
 func isDirTarget(t string) bool {
@@ -107,14 +132,14 @@ func connect(d paths.Dirs, target string, o syncOpts) (*syncer.Session, func() e
 		sr, cw := io.Pipe()
 		done := make(chan error, 1)
 		go func() {
-			err := syncer.Serve(dir, dir, sr, sw)
+			err := syncer.Serve(dir, dir, "", sr, sw)
 			// Close both ends, so the client side never blocks on a server
 			// that has stopped.
 			sw.CloseWithError(err)
 			sr.CloseWithError(err)
 			done <- err
 		}()
-		sess, err := syncer.Open(d.Store, hostname(), cr, cw, cw)
+		sess, err := syncer.Open(d.Store, hostname(), machineID(d), cr, cw, cw)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -137,7 +162,7 @@ func connect(d paths.Dirs, target string, o syncOpts) (*syncer.Session, func() e
 	if err := cmd.Start(); err != nil {
 		return nil, nil, err
 	}
-	sess, err := syncer.Open(d.Store, hostname(), out, in, in)
+	sess, err := syncer.Open(d.Store, hostname(), machineID(d), out, in, in)
 	if err != nil {
 		in.Close()
 		cmd.Wait()
@@ -244,16 +269,15 @@ func syncTarget(d paths.Dirs, target string, o syncOpts) error {
 		return nil
 	}
 	if len(rep.Conflicts) > 0 && !o.clone {
-		resolved, err := settle(d, there, rep, before, round, o.take)
+		resolved, err := settle(d, before, o.take)
 		if err != nil {
 			return err
 		}
 		if resolved > 0 {
-			r2, err := sess.Exchange(false, false)
-			if err != nil {
+			if _, err := sess.Exchange(false, false); err != nil {
 				return err
 			}
-			say("  %s %s", dim("↑"), dim(fmt.Sprintf("sent %s to %s", plural(len(r2.Sent), "resolution", "resolutions"), there)))
+			say("  %s %s", dim("↑"), dim(fmt.Sprintf("sent %s to %s", plural(resolved, "resolution", "resolutions"), there)))
 		}
 	}
 	closed = true
@@ -264,12 +288,16 @@ func syncTarget(d paths.Dirs, target string, o syncOpts) error {
 	rememberRemote(d, target)
 	remaining := conflictsNow(d, rep)
 	secrets := plural(rep.Secrets, "secret", "secrets")
-	if len(remaining) > 0 {
-		say("%s in sync with %s · %s · %s %s", yellow("!"), there, secrets,
+	switch {
+	case len(remaining) > 0:
+		say("%s synced with %s · %s · %s %s", yellow("!"), there, secrets,
 			yellow(plural(len(remaining), "conflict", "conflicts")), dim("(sec resolve)"))
-	} else {
-		say("%s in sync with %s · %s", green("✓"), there, secrets)
+		return &exitError{code: codeConflicts}
+	case len(round.Mismatch)+len(round.Rejected) > 0:
+		say("%s synced with %s, but some files could not be exchanged (above)", red("!"), there)
+		return &exitError{code: 1}
 	}
+	say("%s in sync with %s · %s", green("✓"), there, secrets)
 	return nil
 }
 
@@ -308,14 +336,18 @@ func printReport(there string, rep *syncer.Report, r *syncer.Round, dryRun, init
 	if dryRun && initialized {
 		say("  %s would create the store on %s", green("+"), there)
 	}
+	verb := "replaced"
+	if dryRun {
+		verb = "would replace"
+	}
 	for _, p := range r.Repaired {
-		say("  %s replaced a damaged copy %s", green("✓"), p)
+		say("  %s %s a damaged copy %s", green("✓"), verb, sanitize(p))
 	}
 	for _, m := range r.Mismatch {
-		say("  %s %s differs between the two sides and both copies look intact; one was altered. Compare them by hand", red("!"), m)
+		say("  %s %s differs between the two sides and both copies look intact; one was altered. Compare them by hand", red("!"), sanitize(m))
 	}
 	for _, rj := range r.Rejected {
-		say("  %s refused %s", red("!"), rj)
+		say("  %s refused %s", red("!"), sanitize(rj))
 	}
 	if len(rep.NewConflicts) > 0 && !dryRun {
 		say("  %s changed on both machines: %s", yellow("!"), strings.Join(rep.NewConflicts, ", "))
@@ -330,44 +362,75 @@ func abbreviate(names []string, n int) string {
 	return strings.Join(names[:n], ", ") + fmt.Sprintf(" and %d more", len(names)-n)
 }
 
-// settle resolves conflicts after a sync: automatically with --take, or by asking.
-func settle(d paths.Dirs, there string, rep *syncer.Report, before map[string][]*store.Version, r *syncer.Round, take string) (int, error) {
-	if take != "" {
-		n := 0
-		for _, name := range rep.NewConflicts {
-			id := pickSide(rep.After[name], before[name], r, take)
-			if id == "" {
-				continue
-			}
-			resp, err := client.Do(d, &proto.Request{Op: proto.OpResolve, Name: name, Keep: id})
-			if err != nil {
-				return n, fmt.Errorf("resolving %s: %w", name, err)
-			}
-			say("  %s %s", green("✓"), resp.Message)
-			n++
+// settle resolves conflicts after a sync: with --take, every conflict between a
+// version that was here before the sync and one that arrived; otherwise by
+// asking. It returns how many it resolved.
+func settle(d paths.Dirs, before map[string][]*store.Version, take string) (int, error) {
+	if take == "" {
+		if !interactive() {
+			return 0, nil
 		}
-		return n, nil
+		resp, err := client.Do(d, &proto.Request{Op: proto.OpConflicts})
+		if err != nil || len(resp.Conflicts) == 0 {
+			return 0, err
+		}
+		if !confirm(fmt.Sprintf("  Settle %s now?", plural(len(resp.Conflicts), "conflict", "conflicts")), true) {
+			return 0, nil
+		}
+		return resolveInteractive(d, nil)
 	}
-	if !interactive() {
-		return 0, nil
-	}
-	if !confirm(fmt.Sprintf("  Settle %s now?", plural(len(rep.Conflicts), "conflict", "conflicts")), true) {
-		return 0, nil
-	}
-	return resolveInteractive(d, rep.Conflicts)
-}
-
-// pickSide finds the newest head that came from the chosen side.
-func pickSide(e *store.Entry, localBefore []*store.Version, r *syncer.Round, side string) string {
-	if e == nil {
-		return ""
+	resp, err := client.Do(d, &proto.Request{Op: proto.OpConflicts})
+	if err != nil {
+		return 0, fmt.Errorf("--take needs the store unlocked: %w", err)
 	}
 	local := map[string]bool{}
-	for _, v := range localBefore {
-		local[v.ID] = true
+	for _, vs := range before {
+		for _, v := range vs {
+			local[v.ID] = true
+		}
 	}
-	for _, h := range e.Heads { // newest first
-		if local[h.ID] == (side == "local") {
+	n := 0
+	for _, c := range resp.Conflicts {
+		var seen []string
+		for _, h := range c.Heads {
+			seen = append(seen, h.ID)
+		}
+		keep := pickByTake(c.Heads, local, hostname(), take)
+		if keep == "" {
+			say("  %s %s has no version from the %s side; settle it with `sec resolve %s`", yellow("!"), c.Name, take, c.Name)
+			continue
+		}
+		r, err := client.Do(d, &proto.Request{Op: proto.OpResolve, Name: c.Name, Keep: keep, Heads: seen})
+		if err != nil {
+			return n, fmt.Errorf("resolving %s: %w", c.Name, err)
+		}
+		say("  %s %s", green("✓"), sanitize(r.Message))
+		n++
+	}
+	return n, nil
+}
+
+// pickByTake chooses the head to keep for --take: the newest one that arrived
+// in this sync (remote) or was here before it (local). For a conflict that
+// was already here before the sync, it goes by the machine that wrote each
+// version instead.
+func pickByTake(heads []proto.VersionInfo, here map[string]bool, me, take string) string {
+	arrived, stayed := false, false
+	for _, h := range heads {
+		if here[h.ID] {
+			stayed = true
+		} else {
+			arrived = true
+		}
+	}
+	for _, h := range heads { // newest first
+		var local bool
+		if arrived && stayed {
+			local = here[h.ID]
+		} else {
+			local = strings.EqualFold(h.Host, me)
+		}
+		if local == (take == "local") {
 			return h.ID
 		}
 	}
@@ -510,7 +573,11 @@ func resolveInteractive(d paths.Dirs, names []string) (int, error) {
 			if err != nil {
 				return n, err
 			}
-			req := &proto.Request{Op: proto.OpResolve, Name: c.Name}
+			var seen []string
+			for _, h := range c.Heads {
+				seen = append(seen, h.ID)
+			}
+			req := &proto.Request{Op: proto.OpResolve, Name: c.Name, Heads: seen}
 			switch {
 			case a == "s" || a == "":
 				say(dim("  skipped"))

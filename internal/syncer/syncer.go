@@ -49,6 +49,7 @@ type message struct {
 	Store    string   `json:"store,omitempty"`
 	Host     string   `json:"host,omitempty"`
 	Dir      string   `json:"dir,omitempty"`
+	Machine  string   `json:"machine,omitempty"`
 	Files    []File   `json:"files,omitempty"`
 	Get      []string `json:"get,omitempty"`
 	Init     bool     `json:"init,omitempty"`
@@ -128,11 +129,22 @@ func resolveDir(dir string) string {
 }
 
 func storeID(dir string) string {
+	id, _ := storeState(dir)
+	return id
+}
+
+// storeState returns the store id in dir: "" with no error when there is no
+// store, and an error when sec.json exists but cannot be read (damaged, or a
+// newer format), which must not be mistaken for "no store".
+func storeState(dir string) (string, error) {
+	if !store.Exists(dir) {
+		return "", nil
+	}
 	st, err := store.Open(dir)
 	if err != nil {
-		return ""
+		return "", err
 	}
-	return st.Meta.ID
+	return st.Meta.ID, nil
 }
 
 // wellFormed reports whether data is a plausible file for path. Without the
@@ -162,6 +174,16 @@ func accept(dir string, f File) (replace bool, err error) {
 	}
 	if !wellFormed(f.Path, f.Data) {
 		return false, errors.New("not a valid store file")
+	}
+	if strings.HasPrefix(f.Path, "keys/") {
+		name := strings.Split(f.Path, "/")[1]
+		if entries, err := os.ReadDir(filepath.Join(dir, "keys")); err == nil {
+			for _, e := range entries {
+				if e.Name() != name && strings.EqualFold(e.Name(), name) {
+					return false, fmt.Errorf("%s differs from %s here only in case, which some filesystems cannot keep apart; rename one of them", name, e.Name())
+				}
+			}
+		}
 	}
 	if f.Path == "sec.json" {
 		if store.Exists(dir) {
@@ -266,8 +288,9 @@ func (c *conn) recv() (*message, error) {
 	return &m, nil
 }
 
-// Serve answers one sync session for the store in dir.
-func Serve(dir, host string, r io.Reader, w io.Writer) error {
+// Serve answers one sync session for the store in dir. machine identifies this
+// machine, so a client can tell it is talking to itself.
+func Serve(dir, host, machine string, r io.Reader, w io.Writer) error {
 	c := newConn(r, w)
 	failf := func(format string, args ...any) error {
 		msg := fmt.Sprintf(format, args...)
@@ -281,15 +304,18 @@ func Serve(dir, host string, r io.Reader, w io.Writer) error {
 	if hello.Type != "hello" || hello.Version != Version {
 		return failf("sync protocol version %d is not supported here (this sec speaks %d); update sec on both machines", hello.Version, Version)
 	}
-	id := storeID(dir)
+	id, err := storeState(dir)
+	if err != nil {
+		return failf("the store on %s cannot be read (%v); sync refuses to mix it with another", host, err)
+	}
 	if id != "" && hello.Store != "" && id != hello.Store {
-		return failf("%s holds a different store (%s, not %s). Stores with different ids never sync", host, id, hello.Store)
+		return failf("%s holds a different store (%s, not %s). Stores with different ids never sync. If one of them was rekeyed, switch the other with `sec init --from HOST --replace`", host, id, hello.Store)
 	}
 	inv, err := Inventory(dir)
 	if err != nil {
 		return failf("reading the store on %s: %v", host, err)
 	}
-	if err := c.enc.Encode(message{Type: "hello", Version: Version, Store: id, Host: host, Dir: resolveDir(dir), Files: inv}); err != nil {
+	if err := c.enc.Encode(message{Type: "hello", Version: Version, Store: id, Host: host, Dir: resolveDir(dir), Machine: machine, Files: inv}); err != nil {
 		return err
 	}
 	for {
@@ -333,10 +359,15 @@ type Session struct {
 	LocalStore  string
 }
 
-// Open starts a session over r and w. closer is closed by Close.
-func Open(dir, host string, r io.Reader, w io.Writer, closer io.Closer) (*Session, error) {
+// Open starts a session over r and w. closer is closed by Close. machine
+// identifies this machine.
+func Open(dir, host, machine string, r io.Reader, w io.Writer, closer io.Closer) (*Session, error) {
+	local, err := storeState(dir)
+	if err != nil {
+		return nil, fmt.Errorf("the store here cannot be read: %w", err)
+	}
 	c := newConn(r, w)
-	s := &Session{dir: dir, c: c, closer: closer, LocalStore: storeID(dir), RemoteFiles: map[string]string{}}
+	s := &Session{dir: dir, c: c, closer: closer, LocalStore: local, RemoteFiles: map[string]string{}}
 	if err := c.enc.Encode(message{Type: "hello", Version: Version, Store: s.LocalStore, Host: host}); err != nil {
 		return nil, err
 	}
@@ -348,7 +379,7 @@ func Open(dir, host string, r io.Reader, w io.Writer, closer io.Closer) (*Sessio
 		return nil, fmt.Errorf("the other side speaks sync protocol %d, this sec speaks %d; update sec on both machines", m.Version, Version)
 	}
 	s.RemoteHost, s.RemoteStore = m.Host, m.Store
-	if m.Host == host && m.Dir != "" && m.Dir == resolveDir(dir) {
+	if machine != "" && m.Machine == machine && m.Dir == resolveDir(dir) {
 		return nil, errors.New("that is this machine's own store")
 	}
 	for _, f := range m.Files {
@@ -357,7 +388,7 @@ func Open(dir, host string, r io.Reader, w io.Writer, closer io.Closer) (*Sessio
 		}
 	}
 	if s.LocalStore != "" && s.RemoteStore != "" && s.LocalStore != s.RemoteStore {
-		return nil, fmt.Errorf("%s holds a different store (%s, here %s). Stores with different ids never sync", s.RemoteHost, s.RemoteStore, s.LocalStore)
+		return nil, fmt.Errorf("%s holds a different store (%s, here %s). Stores with different ids never sync. If one of them was rekeyed, switch the other with `sec init --from HOST --replace`", s.RemoteHost, s.RemoteStore, s.LocalStore)
 	}
 	return s, nil
 }
@@ -398,6 +429,11 @@ func (s *Session) Exchange(dryRun, init bool) (*Round, error) {
 		}
 	}
 	for p := range s.RemoteFiles {
+		if l, ok := strings.CutSuffix(p, ".age"); ok {
+			if _, removed := have[l+".revoked"]; removed {
+				continue // removed here; do not fetch it back
+			}
+		}
 		if hs, ok := have[p]; !ok || hs != s.RemoteFiles[p] {
 			get = append(get, p)
 		}
@@ -470,6 +506,21 @@ func (s *Session) Exchange(dryRun, init bool) (*Round, error) {
 		}
 	}
 	if dryRun {
+		// Say what the real run would do with copies that differ.
+		for _, f := range incoming {
+			if !mismatch[f.Path] {
+				continue
+			}
+			mine, _ := os.ReadFile(filepath.Join(s.dir, filepath.FromSlash(f.Path)))
+			switch {
+			case !wellFormed(f.Path, mine) && wellFormed(f.Path, f.Data):
+				r.Repaired = append(r.Repaired, "here: "+f.Path)
+			case wellFormed(f.Path, mine) && !wellFormed(f.Path, f.Data):
+				r.Repaired = append(r.Repaired, "there: "+f.Path)
+			default:
+				r.Mismatch = append(r.Mismatch, f.Path)
+			}
+		}
 		return r, nil
 	}
 	rejected, repaired, err := write(s.dir, incoming)

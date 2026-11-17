@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
+	"unicode"
 
 	"golang.org/x/term"
 )
@@ -54,20 +57,69 @@ func tty() (*os.File, error) {
 	return f, nil
 }
 
-// readSecret asks for a hidden value on the terminal.
+// readSecret asks for a hidden value on the terminal. If the person presses
+// Ctrl-C, the terminal gets its echo back before sec exits.
 func readSecret(prompt string) (string, error) {
 	t, err := tty()
 	if err != nil {
-		return "", err
+		return "", errors.New("no terminal to ask on; pass the value on stdin with --stdin")
 	}
 	defer t.Close()
+	fd := int(t.Fd())
+	state, err := term.GetState(fd)
+	if err != nil {
+		return "", err
+	}
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
+	done := make(chan struct{})
+	defer func() { signal.Stop(sigs); close(done) }()
+	go func() {
+		select {
+		case <-sigs:
+			term.Restore(fd, state)
+			fmt.Fprintln(t)
+			os.Exit(130)
+		case <-done:
+		}
+	}()
 	fmt.Fprint(t, prompt)
-	b, err := term.ReadPassword(int(t.Fd()))
+	b, err := term.ReadPassword(fd)
 	fmt.Fprintln(t)
 	if err != nil {
 		return "", err
 	}
 	return string(b), nil
+}
+
+// stdin is shared by everything that reads lines from standard input, so one
+// command can read several lines (an old and a new passphrase) in turn.
+var stdin = bufio.NewReader(os.Stdin)
+
+func readLine() (string, error) {
+	line, err := stdin.ReadString('\n')
+	if err != nil && line == "" {
+		return "", errors.New("nothing on stdin")
+	}
+	return strings.TrimRight(line, "\r\n"), nil
+}
+
+// sanitize makes text from elsewhere (another machine, a store file) safe to
+// print: control characters, including terminal escape sequences, are shown
+// as escapes instead of being interpreted.
+func sanitize(s string) string {
+	if strings.IndexFunc(s, func(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) }) < 0 {
+		return s
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) {
+			fmt.Fprintf(&b, "\\x%02x", r)
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 // ask asks a question on the terminal and returns the trimmed answer.

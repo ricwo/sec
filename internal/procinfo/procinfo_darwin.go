@@ -56,6 +56,22 @@ func Inspect(pid int, envKeys []string) Proc {
 	return p
 }
 
+// CwdIsClaimed is true: the working directory is not read here, so the
+// caller's own word is used, marked as claimed.
+const CwdIsClaimed = true
+
+// StartTime returns when pid started (microseconds since the epoch), or 0.
+func StartTime(pid int) uint64 {
+	kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil || kp.Proc.P_pid != int32(pid) {
+		return 0
+	}
+	return uint64(kp.Proc.P_starttime.Sec)*1e6 + uint64(kp.Proc.P_starttime.Usec)
+}
+
+// Hardened is not observable on macOS without privileges; it reports true.
+func Hardened(pid int) bool { return true }
+
 // Harden denies debuggers and disables core dumps.
 func Harden() error {
 	if err := unix.PtraceDenyAttach(); err != nil {

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -17,24 +16,64 @@ import (
 
 	"github.com/ricwo/sec/internal/client"
 	"github.com/ricwo/sec/internal/paths"
+	"github.com/ricwo/sec/internal/procinfo"
 	"github.com/ricwo/sec/internal/proto"
 	"github.com/ricwo/sec/internal/store"
 )
 
+// hardenSelf protects a command that holds the passphrase or the store key
+// from other processes of the same user reading its memory.
+func hardenSelf() {
+	if err := procinfo.Harden(); err != nil {
+		warn("could not protect this process from inspection: " + err.Error())
+	}
+}
+
 func cmdInit(d paths.Dirs, args []string) error {
-	p, err := parseArgs(args, flag{long: "from", value: true}, flag{long: "import", value: true}, flag{long: "stdin"})
+	hardenSelf()
+	p, err := parseArgs(args, flag{long: "from", value: true}, flag{long: "import", value: true}, flag{long: "stdin"},
+		flag{long: "replace"}, flag{long: "trust"})
 	if err != nil {
 		return err
 	}
 	if len(p.pos) > 0 {
-		return errors.New("usage: sec init [--from HOST] [--import FILE] [--stdin]")
+		return errors.New("usage: sec init [--from HOST [--replace]] [--import FILE] [--trust] [--stdin]")
+	}
+	if p.has("trust") {
+		st, err := store.Open(d.Store)
+		if err != nil {
+			return err
+		}
+		if !p.has("stdin") && !confirm(fmt.Sprintf("Trust the store in %s (id %s) from now on?", d.Store, shortID(st.Meta.ID)), false) {
+			return errors.New("nothing changed")
+		}
+		if err := store.WritePin(d.TrustFile(), d.Store, st.Meta); err != nil {
+			return err
+		}
+		say("%s this machine now trusts store %s; unlock it with `sec unlock`", green("✓"), shortID(st.Meta.ID))
+		return nil
 	}
 	if store.Exists(d.Store) {
-		return fmt.Errorf("there is already a store at %s (sec status shows it)", d.Store)
+		if p.str("from") == nil || !p.has("replace") {
+			return fmt.Errorf("there is already a store at %s (sec status shows it)", d.Store)
+		}
+		aside := d.Store + ".before-" + time.Now().Format("20060102-150405")
+		if err := os.Rename(d.Store, aside); err != nil {
+			return err
+		}
+		say("Moved this machine's store to %s; delete it once the new one works.", aside)
 	}
 	if from := p.str("from"); from != nil {
 		say("Copying the store from %s…", *from)
 		if err := syncTarget(d, *from, syncOpts{init: true, clone: true}); err != nil {
+			return err
+		}
+		cloned, err := store.Open(d.Store)
+		if err != nil {
+			return err
+		}
+		// Trust what was copied from the machine named on the command line.
+		if err := store.WritePin(d.TrustFile(), d.Store, cloned.Meta); err != nil {
 			return err
 		}
 		say("")
@@ -63,10 +102,13 @@ func cmdInit(d paths.Dirs, args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := store.WritePin(d.TrustFile(), d.Store, st.Meta); err != nil {
+		return err
+	}
 	if err := st.AddUnlock("passphrase", wrapped); err != nil {
 		return err
 	}
-	if _, err := client.Do(d, &proto.Request{Op: proto.OpUnlock, Identity: identity}); err != nil {
+	if _, err := client.Do(d, &proto.Request{Op: proto.OpUnlock, Identity: identity, Method: "passphrase"}); err != nil {
 		return err
 	}
 	say("%s store created and unlocked", green("✓"))
@@ -92,15 +134,18 @@ func cmdInit(d paths.Dirs, args []string) error {
 	return nil
 }
 
+// minPassphrase is the shortest passphrase sec accepts. The store may be copied
+// to backups and other machines, where its passphrase can be attacked offline.
+const minPassphrase = 12
+
 func newPassphrase(fromStdin bool) (string, error) {
-	if fromStdin || !interactive() {
-		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
-		if err != nil && line == "" {
+	if fromStdin {
+		pass, err := readLine()
+		if err != nil {
 			return "", errors.New("no passphrase on stdin")
 		}
-		pass := strings.TrimRight(line, "\r\n")
-		if pass == "" {
-			return "", errors.New("empty passphrase")
+		if len(pass) < minPassphrase {
+			return "", fmt.Errorf("the passphrase needs at least %d characters", minPassphrase)
 		}
 		return pass, nil
 	}
@@ -109,8 +154,8 @@ func newPassphrase(fromStdin bool) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if len(pass) < 12 {
-			say(yellow("Use at least 12 characters; the store may be copied to other machines and backups, where it can be attacked offline."))
+		if len(pass) < minPassphrase {
+			say(yellow(fmt.Sprintf("Use at least %d characters; the store may be copied to other machines and backups, where it can be attacked offline.", minPassphrase)))
 			continue
 		}
 		again, err := readSecret("Again: ")
@@ -131,8 +176,9 @@ type unlockOpts struct {
 }
 
 func cmdUnlock(d paths.Dirs, args []string) error {
+	hardenSelf()
 	p, err := parseArgs(args, flag{long: "stdin"}, flag{long: "ttl", value: true}, flag{long: "remote", value: true},
-		flag{long: "identity-stdin"}, flag{long: "remote-sec", value: true})
+		flag{long: "identity-stdin"}, flag{long: "method", value: true}, flag{long: "remote-sec", value: true})
 	if err != nil {
 		return err
 	}
@@ -148,7 +194,7 @@ func cmdUnlock(d paths.Dirs, args []string) error {
 		if err != nil {
 			return err
 		}
-		if _, err := client.Do(d, &proto.Request{Op: proto.OpUnlock, Identity: strings.TrimSpace(string(b)), TTL: o.ttl}); err != nil {
+		if _, err := client.Do(d, &proto.Request{Op: proto.OpUnlock, Identity: strings.TrimSpace(string(b)), Method: strOr(p.str("method"), ""), TTL: o.ttl}); err != nil {
 			return err
 		}
 		say("%s sec unlocked on %s", green("✓"), hostname())
@@ -161,7 +207,7 @@ func cmdUnlock(d paths.Dirs, args []string) error {
 }
 
 func unlock(d paths.Dirs, o unlockOpts) error {
-	st, err := store.Open(d.Store)
+	st, err := openStore(d)
 	if err != nil {
 		return err
 	}
@@ -169,11 +215,16 @@ func unlock(d paths.Dirs, o unlockOpts) error {
 		say("sec is already unlocked")
 		return nil
 	}
-	identity, method, err := obtainIdentity(d, st, o.stdin)
+	u, err := obtainIdentity(d, st, o.stdin)
 	if err != nil {
 		return err
 	}
-	if _, err := client.Do(d, &proto.Request{Op: proto.OpUnlock, Identity: identity, TTL: o.ttl}); err != nil {
+	method := u.method
+	req := &proto.Request{Op: proto.OpUnlock, Identity: u.identity, Method: method, TTL: o.ttl}
+	if u.passphrase != "" {
+		req.Redact = []string{u.passphrase}
+	}
+	if _, err := client.Do(d, req); err != nil {
 		return err
 	}
 	until := ""
@@ -185,15 +236,16 @@ func unlock(d paths.Dirs, o unlockOpts) error {
 }
 
 func unlockRemote(d paths.Dirs, host string, o unlockOpts, remoteSec string) error {
-	st, err := store.Open(d.Store)
+	st, err := openStore(d)
 	if err != nil {
 		return err
 	}
-	identity, method, err := obtainIdentity(d, st, o.stdin)
+	u, err := obtainIdentity(d, st, o.stdin)
 	if err != nil {
 		return err
 	}
-	args := []string{"unlock", "--identity-stdin"}
+	identity, method := u.identity, u.method
+	args := []string{"unlock", "--identity-stdin", "--method", method}
 	if o.ttl != "" {
 		args = append(args, "--ttl", o.ttl)
 	}
@@ -215,11 +267,29 @@ func unlockRemote(d paths.Dirs, host string, o unlockOpts, remoteSec string) err
 // An unlock file only counts if what it holds is this store's key, and a
 // revocation marker only counts if that key made it: both arrive by sync from
 // places that may not be trustworthy.
-func obtainIdentity(d paths.Dirs, st *store.Store, passFromStdin bool) (string, string, error) {
+// unlocked is the store key and how it was obtained.
+type unlocked struct {
+	identity   string
+	method     string
+	passphrase string // when a passphrase was used, so the daemon keeps it out of the log
+}
+
+func obtainIdentity(d paths.Dirs, st *store.Store, passFromStdin bool) (unlocked, error) {
 	methods, err := st.UnlockMethods()
 	if err != nil {
-		return "", "", err
+		return unlocked{}, err
 	}
+	last := readLastMethod(d)
+	rank := func(m store.UnlockMethod) int {
+		switch {
+		case m.Label == last:
+			return 0
+		case !m.Revoked:
+			return 1
+		}
+		return 2
+	}
+	sort.SliceStable(methods, func(i, j int) bool { return rank(methods[i]) < rank(methods[j]) })
 	var keyed, scrypt []store.UnlockMethod
 	for _, m := range methods {
 		switch {
@@ -230,80 +300,79 @@ func obtainIdentity(d paths.Dirs, st *store.Store, passFromStdin bool) (string, 
 			keyed = append(keyed, m)
 		}
 	}
-	// Unmarked methods first.
-	sort.SliceStable(keyed, func(i, j int) bool { return !keyed[i].Revoked && keyed[j].Revoked })
-	sort.SliceStable(scrypt, func(i, j int) bool { return !scrypt[i].Revoked && scrypt[j].Revoked })
-	check := func(m store.UnlockMethod, identity string) bool {
-		k, err := store.NewKeys(st.Meta, identity)
-		if err != nil {
-			return false
-		}
-		if m.Revoked {
-			if k.VerifyRevocation(m.Label, m.Marker) {
-				return false
-			}
-			warn(fmt.Sprintf("ignoring a removal marker for %s that was not made with the store key", m.Label))
-		}
-		return true
+	// An unlock file counts only if it holds the key this machine trusts.
+	belongs := func(identity string) bool {
+		_, err := store.NewKeys(st.Meta, identity)
+		return err == nil
+	}
+	done := func(identity string, m store.UnlockMethod, pass string) (unlocked, error) {
+		writeLastMethod(d, m.Label)
+		return unlocked{identity: identity, method: m.Label, passphrase: pass}, nil
 	}
 	ids, err := loadIdentityFile(d)
 	if err != nil {
-		return "", "", err
+		return unlocked{}, err
 	}
 	if len(ids) > 0 {
 		for _, m := range keyed {
-			data, err := os.ReadFile(m.Path)
-			if err != nil {
-				continue
-			}
-			if identity, err := store.UnwrapIdentity(data, ids...); err == nil && check(m, identity) {
-				return identity, m.Label, nil
+			if identity, err := store.UnwrapIdentity(m.Data, ids...); err == nil && belongs(identity) {
+				return done(identity, m, "")
 			}
 		}
 	}
 	if len(scrypt) == 0 {
-		return "", "", fmt.Errorf("no unlock method works on this machine. Add one from a machine that can unlock (sec recipients add …), or put a matching key in %s", d.IdentityFile())
+		return unlocked{}, fmt.Errorf("no unlock method works on this machine. Add one from a machine that can unlock (sec recipients add …), or put a matching key in %s", d.IdentityFile())
 	}
-	try := func(pass string) (string, string, bool) {
+	try := func(pass string) (string, store.UnlockMethod, bool) {
 		pid, err := age.NewScryptIdentity(pass)
 		if err != nil {
-			return "", "", false
+			return "", store.UnlockMethod{}, false
 		}
-		// sec writes work factor 18; refuse files that would take minutes and
-		// gigabytes to open.
-		pid.SetMaxWorkFactor(20)
+		// sec writes passphrase files at work factor 18. Higher ones (which
+		// only a planted file would have) are refused instead of costing
+		// seconds and gigabytes each.
+		pid.SetMaxWorkFactor(18)
 		for _, m := range scrypt {
-			data, err := os.ReadFile(m.Path)
-			if err != nil {
-				continue
-			}
-			if identity, err := store.UnwrapIdentity(data, pid); err == nil && check(m, identity) {
-				return identity, m.Label, true
+			if identity, err := store.UnwrapIdentity(m.Data, pid); err == nil && belongs(identity) {
+				return identity, m, true
 			}
 		}
-		return "", "", false
+		return "", store.UnlockMethod{}, false
 	}
-	if passFromStdin || !interactive() {
-		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
-		if err != nil && line == "" {
-			return "", "", errors.New("no terminal to ask for the passphrase; pass it on stdin with --stdin")
+	if passFromStdin {
+		pass, err := readLine()
+		if err != nil {
+			return unlocked{}, errors.New("no passphrase on stdin")
 		}
-		if id, label, ok := try(strings.TrimRight(line, "\r\n")); ok {
-			return id, label, nil
+		if id, m, ok := try(pass); ok {
+			return done(id, m, pass)
 		}
-		return "", "", errors.New("wrong passphrase")
+		return unlocked{}, errors.New("wrong passphrase")
 	}
 	for attempt := 0; attempt < 3; attempt++ {
 		pass, err := readSecret("Passphrase: ")
 		if err != nil {
-			return "", "", err
+			return unlocked{}, err
 		}
-		if id, label, ok := try(pass); ok {
-			return id, label, nil
+		if id, m, ok := try(pass); ok {
+			return done(id, m, pass)
 		}
 		say(yellow("Wrong passphrase."))
 	}
-	return "", "", errors.New("wrong passphrase")
+	return unlocked{}, errors.New("wrong passphrase")
+}
+
+func lastMethodFile(d paths.Dirs) string { return filepath.Join(d.State, "last-unlock") }
+
+func readLastMethod(d paths.Dirs) string {
+	b, _ := os.ReadFile(lastMethodFile(d))
+	return strings.TrimSpace(string(b))
+}
+
+func writeLastMethod(d paths.Dirs, label string) {
+	if os.MkdirAll(d.State, 0o700) == nil {
+		store.WriteFileAtomic(lastMethodFile(d), []byte(label+"\n"))
+	}
 }
 
 // loadIdentityFile reads this machine's age identities. Plugin identities (for
@@ -365,7 +434,7 @@ func cmdStatus(d paths.Dirs, args []string) error {
 		say("No store at %s. Create one with `sec init`, or copy one with `sec init --from HOST`.", d.Store)
 		return nil
 	}
-	st, err := store.Open(d.Store)
+	st, err := openStore(d)
 	if err != nil {
 		return err
 	}
@@ -436,7 +505,8 @@ const recipientsUsage = `sec recipients lists and changes the ways the store can
 store key is encrypted once per method (files in the store's unlock/ folder).
 
   sec recipients                          list them
-  sec recipients add passphrase LABEL     another passphrase
+  sec recipients add passphrase LABEL     another passphrase (--stdin: the current one, then the
+                                          new one, one per line)
   sec recipients add keyfile [LABEL]      a key in this machine's identity file, so the
                                           daemon unlocks on its own when it starts. Anyone
                                           who can read that file can unlock the store
@@ -449,7 +519,12 @@ store key is encrypted once per method (files in the store's unlock/ folder).
 Adding asks you to unlock first, with a method that already works.`
 
 func cmdRecipients(d paths.Dirs, args []string) error {
-	st, err := store.Open(d.Store)
+	hardenSelf()
+	fromStdin := false
+	if n := len(args); n > 0 && args[n-1] == "--stdin" {
+		fromStdin, args = true, args[:n-1]
+	}
+	st, err := openStore(d)
 	if err != nil {
 		return err
 	}
@@ -479,11 +554,11 @@ func cmdRecipients(d paths.Dirs, args []string) error {
 			return errors.New("usage: sec recipients rm LABEL")
 		}
 		say("Unlock first to prove you may remove a way in:")
-		identity, _, err := obtainIdentity(d, st, false)
+		u, err := obtainIdentity(d, st, fromStdin)
 		if err != nil {
 			return err
 		}
-		k, err := store.NewKeys(st.Meta, identity)
+		k, err := store.NewKeys(st.Meta, u.identity)
 		if err != nil {
 			return err
 		}
@@ -491,24 +566,28 @@ func cmdRecipients(d paths.Dirs, args []string) error {
 		if err != nil {
 			return err
 		}
-		live, found := 0, false
+		others, found := 0, false
 		for _, m := range methods {
-			if m.Path != "" && !(m.Revoked && k.VerifyRevocation(m.Label, m.Marker)) {
-				live++
-				found = found || m.Label == args[1]
+			if m.Path == "" {
+				continue
+			}
+			if m.Label == args[1] {
+				found = true
+			} else {
+				others++
 			}
 		}
 		if !found {
 			return fmt.Errorf("no unlock method named %s", args[1])
 		}
-		if live == 1 {
+		if others == 0 {
 			return errors.New("that is the only way to unlock the store; add another first")
 		}
 		if err := st.RevokeUnlock(k, args[1]); err != nil {
 			return err
 		}
-		say("%s removed %s. Run `sec sync` to remove it on the other machines too.", green("✓"), args[1])
-		say(dim("A copy made before removal still opens the store with the old secret."))
+		say("%s removed %s here. `sec sync` removes it on the other machines.", green("✓"), args[1])
+		say(yellow("This retires a way in. It does not lock out anyone who already has that passphrase and a copy of the store, or the store key itself: they can still read every secret, including ones added later."))
 		return nil
 	case "add":
 	default:
@@ -527,7 +606,7 @@ func cmdRecipients(d paths.Dirs, args []string) error {
 		}
 		label = args[2]
 	case "keyfile":
-		label = "keyfile-" + strings.ToLower(hostname())
+		label = fmt.Sprintf("keyfile-%s-%s", strings.ToLower(hostname()), store.NewID()[len(store.NewID())-4:])
 		if len(args) == 3 {
 			label = args[2]
 		}
@@ -539,19 +618,23 @@ func cmdRecipients(d paths.Dirs, args []string) error {
 		if rcp, err = parseAnyRecipient(args[2]); err != nil {
 			return err
 		}
+		if _, pq := rcp.(*age.HybridRecipient); !pq {
+			warn("this recipient is not post-quantum: the store key, and every secret, is only as strong as the weakest unlock method")
+		}
 	}
 	if !store.ValidLabel(label) {
 		return fmt.Errorf("%q is not a valid label: use lowercase letters, digits, '.', '_' and '-'", label)
 	}
 	say("Unlock first to prove you may add a way in:")
-	identity, _, err := obtainIdentity(d, st, false)
+	u, err := obtainIdentity(d, st, fromStdin)
 	if err != nil {
 		return err
 	}
+	identity := u.identity
 	switch args[1] {
 	case "passphrase":
 		say("The new passphrase:")
-		pass, err := newPassphrase(false)
+		pass, err := newPassphrase(fromStdin)
 		if err != nil {
 			return err
 		}
@@ -607,6 +690,19 @@ func parseAnyRecipient(s string) (age.Recipient, error) {
 		return nil, fmt.Errorf("%q is not an age recipient: %w", s, err)
 	}
 	return r, nil
+}
+
+// openStore opens the store through this machine's record of it (the pin), so a
+// sec.json changed in a synced folder cannot change which key is trusted.
+func openStore(d paths.Dirs) (*store.Store, error) {
+	st, warning, err := store.OpenPinned(d.Store, d.TrustFile())
+	if err != nil {
+		return nil, err
+	}
+	if warning != "" {
+		warn(warning)
+	}
+	return st, nil
 }
 
 func contains(l []string, s string) bool {

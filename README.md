@@ -49,7 +49,7 @@ sec sync                      # later: exchange changes with every machine synce
 | `sec env SPEC...` | `export` lines, for `eval "$(sec env ...)"` in an `.envrc` |
 | `sec ls [-l] [--json] [PATTERN]` | search names and sections (`-l`: notes too) |
 
-`get`, `run` and `env` take `--reason TEXT` (or `SEC_REASON`), which goes into the audit log. Exit codes: 1 for an error or an unknown name, 2 when the secret's status forbids handing it out (`INACTIVE`, `REVOKED`, `EXPIRED`), 3 when sec is locked.
+`get`, `run` and `env` take `--reason TEXT` (or `SEC_REASON`), which goes into the audit log. Exit codes: 1 for an error or an unknown name, 2 when the secret's status forbids handing it out (a status starting with `INACTIVE`, `REVOKED` or `EXPIRED`, so `INACTIVE (401)` counts), 3 when sec is locked, 4 when a sync left conflicts to settle.
 
 Secrets carry a status and a note, so a store can say what each key is for, where else it lives, and whether it still works:
 
@@ -96,7 +96,7 @@ SLACK_TOKEN changed on 2 machines:
 ✓ in sync with my-server · 96 secrets
 ```
 
-Every change is a new, immutable version file, and a sync copies the files each side is missing. Nothing is overwritten (except a damaged copy, which sync replaces with the intact one), so a sync never loses a change, and deletions travel like any other change. A secret changed on two machines between syncs ends up with two current versions; reads use the newest and warn until you pick one with `sec resolve` (interactively, or `--keep ID`, `--split` to keep both), or `sec sync --take local|remote`. Values are compared by keyed fingerprints, so you can tell versions apart without seeing them.
+Every change is a new, immutable version file, and a sync copies the files each side is missing. Nothing is overwritten (except a damaged copy, which sync replaces with the intact one), so a sync never loses a change, and deletions travel like any other change. A secret changed on two machines between syncs ends up with two current versions; reads use the newest and warn until you pick one with `sec resolve` (interactively, or `--keep ID`, `--split` to keep both), or `sec sync --take local|remote`. `sec sync` exits 4 while conflicts remain. The same change made on two machines is not a conflict. Values are compared by keyed fingerprints, so you can tell versions apart without seeing them. Names that differ only in case (`api_key`, `API_KEY`) are refused, since macOS cannot keep them apart.
 
 Because files never change, a store can also live in a Syncthing or Dropbox folder: there is nothing for them to conflict on.
 
@@ -114,9 +114,12 @@ sec recipients add passphrase backup
 sec recipients add keyfile    # the daemon unlocks itself at start (see below)
 sec recipients add mac-se age1se1...   # a hardware key: age-plugin-se, age-plugin-yubikey
 sec recipients rm backup      # on every machine, after sync
+sec rekey                     # a new store key, after a leak
 ```
 
-Removing an unlock method leaves a marker authenticated with the store key, so a marker that turns up from anywhere else (say a backup folder others can write to) is ignored. sec never removes the last way in.
+Removing an unlock method deletes its file here and leaves a marker, authenticated with the store key and bound to that exact file, so the other machines remove it when they next unlock. A marker that turns up from anywhere else (say a backup folder others can write to) is ignored, and a marker never removes the method a machine actually unlocks with.
+
+Removing a method retires a way in; it does not lock anyone out. Whoever held that passphrase and a copy of the store, or the store key itself, can still read every secret, including ones added later. If a passphrase or key may have leaked, run `sec rekey`: it moves the store to a new key with a new passphrase, keeping every secret and its history. Other machines then switch with `sec init --from HOST --replace` (or `sec init --trust` where Syncthing brings the new store), and old copies of the store should be deleted.
 
 A `keyfile` unlock method stores a key in `~/.config/sec/identity`, so the daemon unlocks without anyone typing a passphrase, which is convenient on a server that reboots. Anyone who can read that file can unlock the store; use it where that trade is acceptable.
 
@@ -134,7 +137,8 @@ sec log                       # the last 50 requests
 sec log SLACK --since 7d -l   # with details
 sec log --session 4de8497a    # one agent session
 sec log --unused --since 90d  # keys nobody asked for: candidates to revoke
-pbpaste | sec log --match     # which requests received this (leaked?) value
+pbpaste | sec log --match     # which requests received this (leaked?) value; matched inside
+                              # the daemon, at most one a second, whole values only
 sec log --verify              # check the hash chain
 ```
 
@@ -147,17 +151,19 @@ sec runs as you, beside agents that run as you. Within that, it does what it can
 - **Encrypted at rest.** Values, statuses and notes are encrypted with [age](https://age-encryption.org) to a hybrid post-quantum key. Copies in backups, NAS folders and synced directories, and stealers that scan home directories for `.env` files, get ciphertext.
 - **Values stay out of transcripts.** `sec run` and `$(sec get …)` put a value straight into the command that needs it; listings, history, logs and sync reports never show one.
 - **The daemon resists inspection.** On Linux it is non-dumpable (as ssh-agent is), so other processes of the same user cannot read its memory or environment through `/proc`; on macOS it denies debuggers. Core dumps are off.
-- **Versions are authenticated.** Each version carries a MAC keyed by the store key, so a file written by someone who only knows the public key, or moved between secrets, is rejected. A newest version that fails this check makes reads of that secret fail rather than fall back to an older value. While sec is locked, listings and sync reports rely on headers that cannot be checked yet.
-- **Accountability.** Every request is logged with its caller before a value leaves the daemon.
+- **Synced copies cannot be turned against you.** Each version carries a MAC keyed by the store key, and only versions that verify count: a file planted by someone who can write to a synced folder or backup, but has no key, has no effect beyond a line in `sec status`. Each machine records which store it trusts the first time it uses it (`store.json` in its state directory), so a rewritten `sec.json` cannot swap in another key, and which versions it has seen, so a deleted or damaged newest version makes reads fail instead of quietly serving the previous value. While sec is locked, listings and sync reports rely on headers that cannot be checked yet.
+- **Accountability.** Every request is logged with its caller before a value leaves the daemon; values are not handed to a caller the daemon cannot inspect.
 
-It does not stop a process running as you from asking the daemon for a secret, exactly as an agent does. Attribution says which agent asked; it cannot prove it, since a process can set any environment variable and code an agent runs (including a package's install script) has the agent among its parents. A secret handed to a command with `sec run` sits in that command's environment, readable by other processes of the same user while it runs. Treat the log as evidence, and keep the secrets an agent can reach to the ones it needs.
+It does not stop a process running as you from asking the daemon for a secret, exactly as an agent does. Attribution says which agent asked; it cannot prove it, since a process can set any environment variable and code an agent runs (including a package's install script) has the agent among its parents ("verified" means the agent's own executable is among them). A secret handed to a command with `sec run` sits in that command's environment, readable by other processes of the same user while it runs.
+
+Nor can it keep the store key from a determined process running as you at the moment you unlock: such a process can read your terminal, or stop the daemon and stand in for it. sec makes this harder (the commands that handle the passphrase or key are themselves non-dumpable, and they refuse to talk to anything at the socket that is not hardened like the daemon), but on a machine where you do not trust everything that runs as you, run sec under a separate account. Treat the log as evidence, and keep the secrets an agent can reach to the ones it needs.
 
 ## Files
 
 | Path | |
 |---|---|
 | `~/.local/share/sec` | the store: `sec.json`, `keys/NAME/ID.sec`, `unlock/LABEL.age`. Safe to sync and back up |
-| `~/.local/state/sec` | this machine's audit log, daemon socket and log, and remembered sync targets. Never sync it |
+| `~/.local/state/sec` | this machine's audit log, daemon socket and log, which store it trusts (`store.json`), the versions it has seen, and remembered sync targets. Never sync it |
 | `~/.config/sec/identity` | this machine's age identities, for unlock methods that need no passphrase |
 
 `SEC_STORE`, `SEC_STATE`, `SEC_CONFIG` and `SEC_SOCK` override them (as do the `XDG_*` variables). To keep the store in a synced folder, point `SEC_STORE` there or symlink `~/.local/share/sec` to it.
@@ -171,10 +177,10 @@ tail -n +4 keys/OPENAI_API_KEY/<id>.sec | age -d -i store.key   # {"value":"…"
 
 ## Moving from a `.env` file
 
-`sec import FILE` reads any `.env` file the way python-dotenv does. Comments of the form `# ACTIVE (200) | note` above a group of variables become their status and note, `# ===== name =====` headers become sections, and commented-out variables are kept with their status but never handed out. Importing twice changes nothing; `--replace` takes the file's version of secrets that differ.
+`sec import FILE` reads any `.env` file the way python-dotenv 1.2 does (without `${…}` expansion). A status line such as `# ACTIVE (200) | note` directly above a group of variables becomes their status and note; other comments are never kept, since they often hold old values. `# ===== name =====` headers become sections, and commented-out variables (`# NAME=…`, `#NAME=…`) are stored as INACTIVE and never handed out. Importing twice changes nothing, and secrets changed or deleted here since are left alone; `--replace` takes the file's version.
 
 The commands and exit codes of the original shell `sec` (`get`, `run` with `TARGET=NAME`, `env`, `ls -l`, `add --note --section --replace`, `push`) work as before.
 
 ## Status
 
-Works on Linux and macOS (amd64, arm64). Hardware unlock methods (`age-plugin-se`, `age-plugin-yubikey`) go through age's plugin protocol and are not yet covered by tests. Not yet supported: rotating the store key, and shipping audit log checkpoints off the machine.
+Works on Linux and macOS (amd64, arm64). Hardware unlock methods (`age-plugin-se`, `age-plugin-yubikey`) go through age's plugin protocol and are not yet covered by tests; like any method that is not a passphrase or a sec keyfile, they are not post-quantum, and the store key is only as strong as its weakest unlock method. Not yet supported: shipping audit log checkpoints off the machine.

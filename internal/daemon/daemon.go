@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -44,21 +45,31 @@ type Server struct {
 	hardened bool
 	logger   *log.Logger
 
-	mu         sync.Mutex
-	keys       *store.Keys
-	unlockedAt time.Time
-	expires    time.Time
-	cache      map[string]*store.Version
-	entries    map[string]*store.Entry
-	problems   []store.Problem
-	stop       chan struct{}
+	mu     sync.Mutex
+	keys   *store.Keys
+	method string // the unlock method used; removal markers never prune it
+	// redactExtra holds strings to keep out of the log while unlocked, such as
+	// the passphrase that unlocked it (scripts may pass it on a command line).
+	redactExtra []nameValue
+	lastMatch   time.Time
+	seen        *seenLog
+	missing     map[string][]string
+	unlockedAt  time.Time
+	expires     time.Time
+	cache       map[string]*store.Version
+	entries     map[string]*store.Entry
+	problems    []store.Problem
+	stop        chan struct{}
 }
 
 // New prepares a server for the store in dirs.
 func New(dirs paths.Dirs, version string, logger *log.Logger) (*Server, error) {
-	st, err := store.Open(dirs.Store)
+	st, warning, err := store.OpenPinned(dirs.Store, dirs.TrustFile())
 	if err != nil {
 		return nil, err
+	}
+	if warning != "" {
+		logger.Print(warning)
 	}
 	lg, err := audit.Open(dirs.AuditDB())
 	if err != nil {
@@ -69,6 +80,7 @@ func New(dirs paths.Dirs, version string, logger *log.Logger) (*Server, error) {
 	return &Server{
 		dirs: dirs, st: st, storeDir: resolve(dirs.Store), log: lg, host: host, version: version,
 		logger: logger, cache: map[string]*store.Version{}, stop: make(chan struct{}),
+		seen: loadSeen(dirs.SeenFile(st.Meta.ID)),
 	}, nil
 }
 
@@ -95,6 +107,23 @@ func Run(dirs paths.Dirs, version string, logger *log.Logger) error {
 	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		return ErrRunning
 	}
+	if err := os.MkdirAll(filepath.Dir(dirs.Sock), 0o700); err != nil {
+		return err
+	}
+	// One daemon per socket too, whatever its state directory: a second one
+	// must not take over the socket a running daemon serves.
+	sockLock, err := os.OpenFile(dirs.Sock+".lock", os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return err
+	}
+	defer sockLock.Close()
+	if err := unix.Flock(int(sockLock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		return ErrRunning
+	}
+	if c, err := net.DialTimeout("unix", dirs.Sock, time.Second); err == nil {
+		c.Close()
+		return ErrRunning
+	}
 	s, err := New(dirs, version, logger)
 	if err != nil {
 		return err
@@ -105,18 +134,23 @@ func Run(dirs paths.Dirs, version string, logger *log.Logger) error {
 	} else {
 		s.hardened = true
 	}
-	if err := os.MkdirAll(filepath.Dir(dirs.Sock), 0o700); err != nil {
-		return err
+	// A stale socket is removed; anything else at that path is left alone.
+	if fi, err := os.Lstat(dirs.Sock); err == nil {
+		if fi.Mode()&os.ModeSocket == 0 {
+			return fmt.Errorf("%s exists and is not a socket; not touching it", dirs.Sock)
+		}
+		os.Remove(dirs.Sock)
 	}
-	os.Remove(dirs.Sock) // stale: we hold the lock, so no daemon owns it
-	l, err := net.Listen("unix", dirs.Sock)
+	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: dirs.Sock, Net: "unix"})
 	if err != nil {
 		return err
 	}
+	l.SetUnlinkOnClose(false)
 	if err := os.Chmod(dirs.Sock, 0o600); err != nil {
 		l.Close()
 		return err
 	}
+	mine, _ := os.Lstat(dirs.Sock)
 	if err := s.autoUnlock(); err != nil {
 		logger.Printf("identity file did not unlock the store: %v", err)
 	}
@@ -132,26 +166,56 @@ func Run(dirs paths.Dirs, version string, logger *log.Logger) error {
 	go s.expireLoop()
 	logger.Printf("sec daemon %s serving %s on %s (pid %d)", version, s.storeDir, dirs.Sock, os.Getpid())
 	err = s.Serve(l)
-	os.Remove(dirs.Sock)
+	// Remove the socket only if it is still the one this daemon created.
+	if now, statErr := os.Lstat(dirs.Sock); statErr == nil && mine != nil && os.SameFile(now, mine) {
+		os.Remove(dirs.Sock)
+	}
 	return err
 }
 
-// Serve accepts connections until l is closed.
+// maxConns bounds the connections served at once.
+const maxConns = 32
+
+// Serve accepts connections until l is closed. Running out of file
+// descriptors or connection slots makes it wait, not exit.
 func (s *Server) Serve(l net.Listener) error {
+	slots := make(chan struct{}, maxConns)
 	for {
 		c, err := l.Accept()
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return nil
 			}
-			return err
+			s.logger.Printf("accept: %v", err)
+			time.Sleep(100 * time.Millisecond)
+			continue
 		}
-		go s.handleConn(c)
+		select {
+		case slots <- struct{}{}:
+			go func() {
+				defer func() { <-slots }()
+				s.handleConn(c)
+			}()
+		default:
+			json.NewEncoder(c).Encode(proto.Response{Error: "the sec daemon is busy; try again", Code: proto.CodeError})
+			c.Close()
+		}
 	}
 }
 
+// maxRequest bounds one request.
+const maxRequest = 4 << 20
+
 func (s *Server) handleConn(c net.Conn) {
 	defer c.Close()
+	defer func() {
+		// One bad request must not take the daemon (and the unlocked key that
+		// every agent relies on) down with it.
+		if r := recover(); r != nil {
+			s.logger.Printf("request failed: %v", r)
+			json.NewEncoder(c).Encode(proto.Response{Error: fmt.Sprintf("internal error: %v (see the daemon log)", r), Code: proto.CodeError})
+		}
+	}()
 	c.SetDeadline(time.Now().Add(2 * time.Minute))
 	uc, ok := c.(*net.UnixConn)
 	if !ok {
@@ -162,19 +226,33 @@ func (s *Server) handleConn(c net.Conn) {
 		s.logger.Printf("peer credentials: %v", err)
 		return
 	}
+	// The caller's start time right away, to notice if its pid is reused
+	// (it exited and another process took the number) before inspection.
+	started := procinfo.StartTime(pid)
 	enc := json.NewEncoder(c)
 	if uid != os.Getuid() {
 		enc.Encode(proto.Response{Error: "permission denied", Code: proto.CodeError})
 		return
 	}
 	var req proto.Request
-	if err := json.NewDecoder(bufio.NewReader(io.LimitReader(c, 16<<20))).Decode(&req); err != nil {
+	if err := json.NewDecoder(bufio.NewReader(io.LimitReader(c, maxRequest))).Decode(&req); err != nil {
 		enc.Encode(proto.Response{Error: "bad request: " + err.Error(), Code: proto.CodeError})
 		return
 	}
-	resp := s.Handle(&req, func() *caller { return inspectCaller(pid, uid, req.Cwd, req.Reason) })
+	resp := s.Handle(&req, func() *caller { return inspectCaller(pid, uid, started, req.Cwd, req.Reason) })
 	if err := enc.Encode(resp); err != nil {
 		s.logger.Printf("writing response: %v", err)
+		if len(resp.Values) > 0 {
+			// The log already says these were handed out; say they were not.
+			names := make([]string, len(resp.Values))
+			for i, kv := range resp.Values {
+				names[i] = kv.Name
+			}
+			s.log.Append([]audit.Event{{
+				Host: s.host, Request: store.NewID(), Op: "undelivered", Outcome: audit.Failed,
+				Detail: "the reply carrying " + strings.Join(names, ", ") + " could not be written", PeerPID: pid, PeerUID: uid,
+			}})
+		}
 	}
 }
 
@@ -221,23 +299,28 @@ func now() time.Time { return time.Now().Round(0) }
 // refresh picks up versions written since the last request, by this daemon or
 // by anything else (sync, Syncthing), and decrypts them if unlocked.
 func (s *Server) refresh() error {
-	// The store may have been replaced under the daemon (deleted and created
-	// again, or cloned anew). Its key is then a different one: lock.
-	cur, err := store.Open(s.st.Dir)
+	// Which store this machine trusts is recorded outside the store (the pin);
+	// sec.json is only a hint. If the record now names another store (sec init
+	// ran again), the key held is for the old one: lock.
+	cur, warning, err := store.OpenPinned(s.st.Dir, s.dirs.TrustFile())
 	if err != nil {
 		s.lockLocked()
 		return err
 	}
-	if cur.Meta.ID != s.st.Meta.ID {
-		s.logger.Printf("the store at %s was replaced (id %s, was %s); locking", s.st.Dir, cur.Meta.ID, s.st.Meta.ID)
-		s.st = cur
+	if cur.Meta.ID != s.st.Meta.ID || cur.Meta.Recipient != s.st.Meta.Recipient {
+		s.logger.Printf("the store at %s is now %s (was %s); locking", s.st.Dir, cur.Meta.ID, s.st.Meta.ID)
 		s.lockLocked()
+		s.seen = loadSeen(s.dirs.SeenFile(cur.Meta.ID))
 	}
+	s.st = cur
 	byName, problems, err := s.st.Scan(s.cache)
 	if err != nil {
 		return err
 	}
-	// Forget cached files that are gone (removed by hand, or a pruned store).
+	if warning != "" {
+		problems = append(problems, store.Problem{Path: s.st.Dir, Err: warning})
+	}
+	// Forget cached files that are gone.
 	live := map[string]bool{}
 	for _, vs := range byName {
 		for _, v := range vs {
@@ -249,11 +332,15 @@ func (s *Server) refresh() error {
 			delete(s.cache, p)
 		}
 	}
+	s.missing = nil
 	if s.keys != nil {
-		// A version that fails to verify stays in the history, so it still
-		// replaces its parents: reads of that secret then fail loudly instead
-		// of quietly falling back to an older value.
-		for _, vs := range byName {
+		// Only versions that verify count. Anything else (damage, or a file
+		// planted by someone without the key) is listed as a problem and has
+		// no effect on what is served.
+		verified := map[string][]*store.Version{}
+		present := map[string]bool{}
+		var all []*store.Version
+		for name, vs := range byName {
 			for _, v := range vs {
 				if v.Body == nil && v.Err == "" {
 					if err := s.keys.Decrypt(v); err != nil {
@@ -262,18 +349,24 @@ func (s *Server) refresh() error {
 				}
 				if v.Err != "" {
 					problems = append(problems, store.Problem{Path: v.Path, Name: v.Name, ID: v.ID, Err: v.Err})
+					continue
 				}
+				verified[name] = append(verified[name], v)
+				present[v.ID] = true
+				all = append(all, v)
 			}
 		}
-		pruned, forged, err := s.st.PruneRevoked(s.keys)
-		for _, l := range pruned {
-			s.logger.Printf("removed unlock method %s (revoked)", l)
+		if err := s.seen.add(all); err != nil {
+			problems = append(problems, store.Problem{Path: s.seen.path, Err: "recording seen versions: " + err.Error()})
 		}
-		for _, l := range forged {
-			s.logger.Printf("ignored and deleted a revocation marker for %s that was not made with the store key", l)
+		s.missing = s.seen.missing(present)
+		byName = verified
+		pruned, err := s.st.PruneRevoked(s.keys, s.method)
+		for _, l := range pruned {
+			s.logger.Printf("removed unlock method %s (removed on another machine)", l)
 		}
 		if err != nil {
-			problems = append(problems, store.Problem{Path: s.st.Dir, Err: "pruning revoked unlock methods: " + err.Error()})
+			problems = append(problems, store.Problem{Path: s.st.Dir, Err: "removing unlock methods: " + err.Error()})
 		}
 	}
 	s.entries = store.BuildAll(byName)
@@ -281,27 +374,27 @@ func (s *Server) refresh() error {
 	return nil
 }
 
-// damaged returns the path of an unreadable version of name that is newer than
-// what reads would use, or "".
+// damaged explains why name cannot be trusted right now, or returns "": a
+// version this machine verified before is missing or no longer verifies, so
+// what is left may be older than the truth.
 func (s *Server) damaged(name string) string {
-	e := s.entries[name]
-	if e != nil && e.Current != nil && e.Current.Err != "" {
-		return e.Current.Path
+	ids := s.missing[name]
+	if len(ids) == 0 {
+		return ""
 	}
-	for _, p := range s.problems {
-		if p.Name == name && p.ID != "" && (e == nil || e.Current == nil || p.ID > e.Current.ID) {
-			return p.Path
-		}
-	}
-	return ""
+	sort.Strings(ids)
+	id := ids[len(ids)-1]
+	path := s.st.VersionPath(name, id)
+	return fmt.Sprintf("version %s of %s, which this machine has seen before, is missing or no longer verifies (%s). Serving what is left could roll it back. `sec sync` with a machine that has a good copy restores it; if you restored an older copy of the store on purpose, delete %s", id[len(id)-8:], name, path, s.seen.path)
 }
 
-func (s *Server) unlock(identity string, ttl time.Duration) error {
+func (s *Server) unlock(identity, method string, ttl time.Duration) error {
 	k, err := store.NewKeys(s.st.Meta, identity)
 	if err != nil {
 		return err
 	}
 	s.keys = k
+	s.method = method
 	s.unlockedAt = now()
 	s.expires = time.Time{}
 	if ttl > 0 {
@@ -337,6 +430,8 @@ func (s *Server) expireLoop() {
 // lockLocked forgets the key and every decrypted value. s.mu must be held.
 func (s *Server) lockLocked() {
 	s.keys = nil
+	s.method = ""
+	s.redactExtra = nil
 	s.unlockedAt, s.expires = time.Time{}, time.Time{}
 	s.cache = map[string]*store.Version{}
 	s.entries = nil
@@ -383,13 +478,12 @@ func (s *Server) autoUnlock() error {
 		if err != nil {
 			continue
 		}
-		k, err := store.NewKeys(s.st.Meta, identity)
-		if err != nil || (m.Revoked && k.VerifyRevocation(m.Label, m.Marker)) {
+		if _, err := store.NewKeys(s.st.Meta, identity); err != nil {
 			continue
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if err := s.unlock(identity, 0); err != nil {
+		if err := s.unlock(identity, m.Label, 0); err != nil {
 			return err
 		}
 		if _, err := s.log.Append([]audit.Event{{
@@ -421,12 +515,24 @@ func (s *Server) record(req *proto.Request, events []audit.Event) error {
 	r := newRedactor(s.knownValues(req))
 	id := store.NewID()
 	for i := range events {
-		events[i].Host = s.host
-		events[i].Request = id
-		events[i].Argv = r.apply(events[i].Argv, 2000)
-		events[i].Parent = r.apply(events[i].Parent, 4000)
-		events[i].Reason = r.apply(events[i].Reason, 500)
-		events[i].Detail = r.apply(events[i].Detail, 500)
+		e := &events[i]
+		e.Host = s.host
+		e.Request = id
+		e.Argv = r.applyJSONList(e.Argv, 2000)
+		e.Parent = r.apply(e.Parent, 4000)
+		e.Reason = r.apply(e.Reason, 500)
+		e.Detail = r.apply(e.Detail, 500)
+		e.Key = r.apply(e.Key, 128)
+		e.Session = r.apply(e.Session, 200)
+		e.Pane = r.apply(e.Pane, 100)
+		e.Env = r.apply(e.Env, 2000)
+		e.Cwd = r.apply(e.Cwd, 1000)
+		e.Repo = r.apply(e.Repo, 1000)
+		e.Branch = r.apply(e.Branch, 200)
+		e.Exe = r.apply(e.Exe, 1000)
+		e.Agent = r.apply(e.Agent, 64)
+		e.AgentVersion = r.apply(e.AgentVersion, 64)
+		e.Ancestry = r.apply(e.Ancestry, 4000)
 	}
 	_, err := s.log.Append(events)
 	if err != nil {
@@ -460,7 +566,11 @@ func (s *Server) knownValues(req *proto.Request) []nameValue {
 		if req.Identity != "" {
 			out = append(out, nameValue{"store_key", req.Identity})
 		}
+		for _, v := range req.Redact {
+			out = append(out, nameValue{"passphrase", v})
+		}
 	}
+	out = append(out, s.redactExtra...)
 	return out
 }
 

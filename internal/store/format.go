@@ -2,13 +2,17 @@ package store
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/ricwo/sec/internal/ids"
 )
@@ -46,6 +50,9 @@ type Header struct {
 	// Body is a keyed tag over the name and the encrypted body. Two versions of a
 	// name with the same tag hold the same value and metadata.
 	Body string `json:"body"`
+	// Payload is the SHA-256 of the encrypted payload as stored, so a damaged
+	// copy is recognised (and replaced by sync) without the store key.
+	Payload string `json:"payload"`
 }
 
 // Body is the encrypted part of a version.
@@ -54,7 +61,16 @@ type Body struct {
 	Status  string `json:"status,omitempty"`
 	Note    string `json:"note,omitempty"`
 	Section string `json:"section,omitempty"`
+	// Pad rounds the encrypted body up to a multiple of padTo bytes, so the
+	// file size does not give away the length of the value. Cleared on read.
+	Pad string `json:"pad,omitempty"`
 }
+
+const padTo = 256
+
+// MaxValueSize bounds a value, so every version file stays far below
+// MaxFileSize after encryption and armor.
+const MaxValueSize = 256 << 10
 
 var (
 	nameRE  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
@@ -115,10 +131,32 @@ func parseVersion(data []byte) (*rawVersion, error) {
 	if h.Op != OpSet && h.Op != OpDelete {
 		return nil, fmt.Errorf("unknown op %q", h.Op)
 	}
+	seen := map[string]bool{}
 	for _, p := range h.Parents {
-		if !ValidID(p) {
+		if !ValidID(p) || p == h.ID || seen[p] {
 			return nil, errors.New("bad parent id in header")
 		}
+		seen[p] = true
+	}
+	if !printable(h.Host) || !printable(h.By) {
+		return nil, errors.New("host or author is not printable text")
+	}
+	if sum := sha256.Sum256(parts[3]); h.Payload != hex.EncodeToString(sum[:]) {
+		return nil, errors.New("payload damaged (it does not match its header)")
 	}
 	return &rawVersion{Header: h, HeaderLine: parts[1], MAC: mac, Payload: parts[3]}, nil
+}
+
+// printable accepts short, single-line text without control characters, so
+// header fields can be shown in a terminal or a transcript as they are.
+func printable(s string) bool {
+	if len(s) > 128 || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' || unicode.Is(unicode.Bidi_Control, r) {
+			return false
+		}
+	}
+	return true
 }

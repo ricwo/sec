@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"filippo.io/age"
+
+	"github.com/ricwo/sec/internal/store"
 )
 
 var binary string
@@ -264,5 +269,133 @@ func TestDryRunAndOversizedInput(t *testing.T) {
 	big := strings.Repeat("x", 1<<20+10)
 	if errs := a.code(1, big, "add", "BIG"); !strings.Contains(errs, "larger than") {
 		t.Fatalf("oversized value: %s", errs)
+	}
+}
+
+func TestRekeyAndSwitchOtherMachine(t *testing.T) {
+	a := newMachine(t)
+	a.ok(pass, "init", "--stdin")
+	a.ok("v1", "add", "KEY")
+	b := newMachine(t)
+	b.ok(pass, "init", "--from", a.store(), "--stdin")
+	data, _ := os.ReadFile(filepath.Join(a.store(), "unlock", "passphrase.age"))
+	a.ok(pass+"a brand new passphrase\n", "rekey", "--stdin")
+	if got := a.ok("", "get", "KEY"); got != "v1" {
+		t.Fatalf("after rekey: %q", got)
+	}
+	a.ok("v2", "add", "AFTER")
+	// b still has the old store and cannot sync with the rekeyed one.
+	if _, errs, code := b.run("", "sync", a.store()); code == 0 || !strings.Contains(errs, "--replace") {
+		t.Fatalf("sync with a rekeyed store: %d %s", code, errs)
+	}
+	b.ok("a brand new passphrase\n", "init", "--from", a.store(), "--replace", "--stdin")
+	if got := b.ok("", "get", "AFTER"); got != "v2" {
+		t.Fatalf("b after switching: %q", got)
+	}
+	// Someone holding the old unlock file and passphrase recovers the old
+	// store key, which opens nothing written after the rekey.
+	oldDir := mustGlob(t, filepath.Join(filepath.Dir(a.store()), ".store.before-rekey-*"))[0]
+	oldStore, err := store.Open(oldDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid, _ := age.NewScryptIdentity(strings.TrimSpace(pass))
+	oldIdentity, err := store.UnwrapIdentity(data, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldKeys, err := store.NewKeys(oldStore.Meta, oldIdentity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range mustGlob(t, filepath.Join(a.store(), "keys", "AFTER", "*.sec")) {
+		raw, _ := os.ReadFile(f)
+		if _, _, err := oldKeys.Open(raw); err == nil {
+			t.Fatal("the old key opens a secret added after the rekey")
+		}
+	}
+}
+
+func mustGlob(t *testing.T, p string) []string {
+	m, err := filepath.Glob(p)
+	if err != nil || len(m) == 0 {
+		t.Fatalf("glob %s: %v", p, err)
+	}
+	return m
+}
+
+func TestRefusesUnhardenedDaemon(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("checks /proc")
+	}
+	a := newMachine(t)
+	a.ok(pass, "init", "--stdin")
+	a.ok("", "daemon", "--stop")
+	// Something else listens on the socket, waiting for the store key.
+	sock := filepath.Join(a.root, "s.sock")
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	got := make(chan string, 1)
+	go func() {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		b := make([]byte, 4096)
+		n, _ := c.Read(b)
+		got <- string(b[:n])
+		c.Close()
+	}()
+	if _, errs, code := a.run(pass, "unlock", "--stdin"); code == 0 || !strings.Contains(errs, "not a hardened sec daemon") {
+		t.Fatalf("talked to an impostor: %d %s", code, errs)
+	}
+	select {
+	case req := <-got:
+		if strings.Contains(req, "AGE-SECRET-KEY") {
+			t.Fatal("the store key went to an impostor")
+		}
+	case <-time.After(time.Second):
+	}
+}
+
+func TestSyncConflictsExitAndTakeLater(t *testing.T) {
+	a := newMachine(t)
+	a.ok(pass, "init", "--stdin")
+	a.ok("base", "add", "X")
+	dir := filepath.Join(a.root, "shared")
+	a.ok("", "sync", dir, "--init")
+	b := newMachine(t)
+	b.ok(pass, "init", "--from", dir, "--stdin")
+	a.ok("from-a", "add", "X", "--replace")
+	b.ok("from-b", "add", "X", "--replace")
+	b.ok("", "sync", dir)
+	a.ok("", "sync", dir, "--take", "remote")
+	if got := a.ok("", "get", "X"); got != "from-b" {
+		t.Fatalf("after --take remote: %q", got)
+	}
+	// Without --take, a sync that leaves a conflict exits 4.
+	b.ok("", "sync", dir) // b gets the resolution first
+	a.ok("from-a-again", "add", "X", "--replace")
+	b.ok("from-b-again", "add", "X", "--replace")
+	b.ok("", "sync", dir)
+	a.code(4, "", "sync", dir)
+}
+
+func TestRewrittenSecJSONInSyncedCopy(t *testing.T) {
+	a := newMachine(t)
+	a.ok(pass, "init", "--stdin")
+	a.ok("real-value", "add", "DATABASE_URL")
+	// Someone who can write to the store folder points sec.json elsewhere.
+	path := filepath.Join(a.store(), "sec.json")
+	raw, _ := os.ReadFile(path)
+	os.WriteFile(path, []byte(strings.Replace(string(raw), `"recipient": "age1`, `"recipient": "age1x`, 1)), 0o600)
+	if got := a.ok("", "get", "DATABASE_URL"); got != "real-value" {
+		t.Fatalf("got %q", got)
+	}
+	if status := a.ok("", "status"); !strings.Contains(status, "using this machine's record") {
+		t.Fatalf("status does not report the rewritten sec.json:\n%s", status)
 	}
 }

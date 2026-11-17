@@ -2,6 +2,7 @@ package legacy
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -41,7 +42,7 @@ not a variable line
 		{Name: "plain", Value: "value", Section: "not tested", Status: "UNTESTED", Note: "no safe test", Line: 17},
 		{Name: "QUOTED", Value: "a\nb \"c\"", Section: "not tested", Status: "UNTESTED", Note: "no safe test", Line: 18},
 		{Name: "EMPTY", Value: "", Section: "not tested", Status: "UNTESTED", Note: "no safe test", Line: 19},
-		{Name: "NOTED", Value: "1", Section: "not tested", Note: "just a comment about the next one", Line: 21},
+		{Name: "NOTED", Value: "1", Section: "not tested", Line: 21},
 	}
 	if !reflect.DeepEqual(res.Entries, want) {
 		for i := range res.Entries {
@@ -59,7 +60,8 @@ func TestMultilineQuoted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Entries) != 3 || res.Entries[0].Value != "line1\nline2" || res.Entries[1].Value != "x" || res.Entries[2].Value != "a\nb" {
+	// A commented-out value never continues onto the next line.
+	if len(res.Entries) != 2 || res.Entries[0].Value != "line1\nline2" || res.Entries[1].Value != "x" {
 		t.Fatalf("%+v", res.Entries)
 	}
 }
@@ -81,8 +83,63 @@ func TestExportAndSpaces(t *testing.T) {
 }
 
 func TestUnterminatedQuote(t *testing.T) {
-	if _, err := Parse("A='open\n"); err == nil {
-		t.Fatal("unterminated quote accepted")
+	res, err := Parse("A='open\nB=1\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Like python-dotenv: the bad line is skipped and parsing goes on.
+	if len(res.Entries) != 1 || res.Entries[0].Name != "B" || len(res.Skipped) != 1 {
+		t.Fatalf("%+v", res)
+	}
+}
+
+func TestCommentsNeverBecomeNotes(t *testing.T) {
+	res, err := Parse("# ACTIVE (200) | prod\nSTRIPE_KEY=sk_live_current\n#STRIPE_KEY_OLD=sk_live_OLD\n##X=1\n#\tY=2\n# old token: sk-leaked\nSTRIPE_WEBHOOK=whsec\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range res.Entries {
+		if strings.Contains(e.Note, "sk_live") || strings.Contains(e.Note, "sk-leaked") {
+			t.Fatalf("value in a note: %+v", e)
+		}
+	}
+	byName := map[string]Entry{}
+	for _, e := range res.Entries {
+		byName[e.Name] = e
+	}
+	for _, n := range []string{"STRIPE_KEY_OLD", "X", "Y"} {
+		if !byName[n].Commented {
+			t.Fatalf("%s should be a commented-out entry: %+v", n, byName[n])
+		}
+	}
+	if byName["STRIPE_WEBHOOK"].Status != "" || byName["STRIPE_KEY"].Status != "ACTIVE" {
+		t.Fatalf("statuses: %+v", res.Entries)
+	}
+}
+
+func TestDotenvEdgeCases(t *testing.T) {
+	input := "\uFEFF" + `WINPATH='C:\\Users\\'
+# ACTIVE (200)
+HF_TOKEN=hf_live
+EMPTYC= # add later
+HASH=#notacomment
+BAD="bar"baz
+GOOD="x" # fine
+`
+	res, err := Parse(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, e := range res.Entries {
+		got[e.Name] = e.Value
+	}
+	want := map[string]string{"WINPATH": `C:\Users\`, "HF_TOKEN": "hf_live", "EMPTYC": "", "HASH": "#notacomment", "GOOD": "x"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %q", got)
+	}
+	if !reflect.DeepEqual(res.Skipped, []int{6}) {
+		t.Fatalf("skipped %v", res.Skipped)
 	}
 }
 
