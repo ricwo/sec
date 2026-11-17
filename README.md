@@ -16,13 +16,13 @@ sec log
 
 ## Install
 
-Linux and macOS. Go 1.26 or later:
+Linux and macOS. Each release has static binaries for both (amd64, arm64), with checksums:
 
 ```sh
-go install github.com/ricwo/sec/cmd/sec@latest
+gh release download -R ricwo/sec -p sec-darwin-arm64 -O ~/.local/bin/sec && chmod +x ~/.local/bin/sec
 ```
 
-or from a checkout, `make install` (into `~/.local/bin`). The binary is static (no cgo), so `GOOS=darwin GOARCH=arm64 make build` on Linux produces a Mac binary.
+From source (Go 1.26 or later): `make install` (into `~/.local/bin`), or `go install github.com/ricwo/sec/cmd/sec@latest`. Releases are cut by pushing a tag: `git tag v0.2.0 && git push --tags`.
 
 ## Start
 
