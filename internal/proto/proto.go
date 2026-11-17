@@ -24,7 +24,14 @@ type Request struct {
 	Split bool   `json:"split,omitempty"`
 
 	Identity string `json:"identity,omitempty"` // unlock
-	TTL      string `json:"ttl,omitempty"`
+	Method   string `json:"method,omitempty"`   // the unlock method that produced Identity
+	// Redact lists strings the daemon keeps out of the log while unlocked,
+	// such as the passphrase that unlocked it.
+	Redact []string `json:"redact,omitempty"`
+	TTL    string   `json:"ttl,omitempty"`
+	// Heads are the conflicting versions the user was shown; resolve refuses
+	// if they changed since.
+	Heads []string `json:"heads,omitempty"`
 
 	Reason  string        `json:"reason,omitempty"`
 	Entries []ImportEntry `json:"entries,omitempty"`
@@ -35,22 +42,22 @@ type Request struct {
 
 // Ops.
 const (
-	OpStatus      = "status"
-	OpUnlock      = "unlock"
-	OpLock        = "lock"
-	OpList        = "ls"
-	OpGet         = "get"
-	OpRun         = "run"
-	OpEnv         = "env"
-	OpAdd         = "add"
-	OpEdit        = "edit"
-	OpRemove      = "rm"
-	OpHistory     = "history"
-	OpConflicts   = "conflicts"
-	OpResolve     = "resolve"
-	OpImport      = "import"
-	OpFingerprint = "fingerprint"
-	OpShutdown    = "shutdown"
+	OpStatus    = "status"
+	OpUnlock    = "unlock"
+	OpLock      = "lock"
+	OpList      = "ls"
+	OpGet       = "get"
+	OpRun       = "run"
+	OpEnv       = "env"
+	OpAdd       = "add"
+	OpEdit      = "edit"
+	OpRemove    = "rm"
+	OpHistory   = "history"
+	OpConflicts = "conflicts"
+	OpResolve   = "resolve"
+	OpImport    = "import"
+	OpMatch     = "match"
+	OpShutdown  = "shutdown"
 )
 
 // Exit codes the client uses for errors.
@@ -74,7 +81,7 @@ type Response struct {
 	History   []VersionInfo `json:"history,omitempty"`
 	Conflicts []Conflict    `json:"conflicts,omitempty"`
 	Import    *ImportResult `json:"import,omitempty"`
-	FP        string        `json:"fp,omitempty"`
+	Matches   []Match       `json:"matches,omitempty"`
 	Version   string        `json:"version,omitempty"`
 	Message   string        `json:"message,omitempty"`
 }
@@ -119,6 +126,17 @@ type VersionInfo struct {
 type Conflict struct {
 	Name  string        `json:"name"`
 	Heads []VersionInfo `json:"heads"`
+}
+
+// Match is a logged request that handed out or stored a value.
+type Match struct {
+	Seq     int64  `json:"seq"`
+	Time    string `json:"time"`
+	Op      string `json:"op"`
+	Key     string `json:"key"`
+	Agent   string `json:"agent,omitempty"`
+	Session string `json:"session,omitempty"`
+	Cwd     string `json:"cwd,omitempty"`
 }
 
 // Status describes the daemon.

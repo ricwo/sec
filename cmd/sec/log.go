@@ -73,11 +73,25 @@ func cmdLog(d paths.Dirs, args []string) error {
 		if err != nil {
 			return err
 		}
-		resp, err := client.Do(d, &proto.Request{Op: proto.OpFingerprint, Value: &value})
+		resp, err := client.Do(d, &proto.Request{Op: proto.OpMatch, Value: &value})
 		if err != nil {
 			return err
 		}
-		f.ValueFP, f.Limit = resp.FP, 0
+		if p.has("json") {
+			return printJSON(resp.Matches)
+		}
+		if len(resp.Matches) == 0 {
+			say("No request in this machine's log handed out or stored that value.")
+			return nil
+		}
+		say("%s handed out or stored that value:", plural(len(resp.Matches), "request", "requests"))
+		for _, m := range resp.Matches {
+			e, _ := lg.Query(audit.Filter{Seq: m.Seq})
+			if len(e) == 1 {
+				printEvent(e[0], p.has("long"))
+			}
+		}
+		return nil
 	}
 	evs, err := lg.Query(f)
 	if err != nil {
@@ -88,13 +102,6 @@ func cmdLog(d paths.Dirs, args []string) error {
 			evs = []audit.Event{}
 		}
 		return printJSON(evs)
-	}
-	if p.has("match") {
-		if len(evs) == 0 {
-			say("No request in this machine's log received that value.")
-			return nil
-		}
-		say("%s handed out or stored that value:", plural(len(evs), "request", "requests"))
 	}
 	for _, e := range evs {
 		printEvent(e, p.has("long"))
@@ -134,7 +141,7 @@ func printEvent(e audit.Event, long bool) {
 	if e.Branch != "" {
 		where += " (" + e.Branch + ")"
 	}
-	fmt.Printf("%s  %-22s %-9s %-26s %s %s\n", t.Local().Format("01-02 15:04:05"), who, e.Op, e.Key, outcome, where)
+	fmt.Printf("%s  %-22s %-9s %-26s %s %s\n", t.Local().Format("01-02 15:04:05"), sanitize(who), e.Op, e.Key, outcome, sanitize(where))
 	if !long {
 		return
 	}
@@ -143,25 +150,26 @@ func printEvent(e audit.Event, long bool) {
 			fmt.Printf("    %-9s %s\n", k, v)
 		}
 	}
-	cmd := e.Parent
+	cmd := sanitize(strings.ReplaceAll(e.Parent, "\n", "\x00"))
+	cmd = strings.ReplaceAll(cmd, `\x00`, "\n")
 	if lines := strings.Split(cmd, "\n"); len(lines) > 3 {
 		cmd = strings.Join(lines[:3], "\n              ") + fmt.Sprintf(" … (%d more lines; --json has all)", len(lines)-3)
 	} else {
 		cmd = strings.Join(lines, "\n              ")
 	}
 	detail("command", cmd)
-	detail("reason", e.Reason)
-	detail("detail", e.Detail)
-	detail("process", fmt.Sprintf("pid %d %s", e.PeerPID, e.Exe))
+	detail("reason", sanitize(e.Reason))
+	detail("detail", sanitize(e.Detail))
+	detail("process", fmt.Sprintf("pid %d %s", e.PeerPID, sanitize(e.Exe)))
 	if e.Agent != "" {
 		v := "claimed only (its process is not among the caller's parents)"
 		if e.Verified {
 			v = fmt.Sprintf("agent process %d is a parent", e.AgentPID)
 		}
-		detail("agent", fmt.Sprintf("%s %s, %s", e.Agent, e.AgentVersion, v))
+		detail("agent", sanitize(fmt.Sprintf("%s %s, %s", e.Agent, e.AgentVersion, v)))
 	}
-	detail("session", e.Session)
-	detail("pane", e.Pane)
+	detail("session", sanitize(e.Session))
+	detail("pane", sanitize(e.Pane))
 	detail("version", e.Version)
 	if e.ValueFP != "" {
 		detail("value", e.ValueFP[:16])

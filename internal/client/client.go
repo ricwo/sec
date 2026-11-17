@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ricwo/sec/internal/paths"
+	"github.com/ricwo/sec/internal/procinfo"
 	"github.com/ricwo/sec/internal/proto"
 	"github.com/ricwo/sec/internal/store"
 )
@@ -45,6 +46,9 @@ func Do(dirs paths.Dirs, req *proto.Request) (*proto.Response, error) {
 		}
 	}
 	defer c.Close()
+	if err := checkDaemon(c, dirs); err != nil {
+		return nil, err
+	}
 	c.SetDeadline(time.Now().Add(3 * time.Minute))
 	if err := json.NewEncoder(c).Encode(req); err != nil {
 		return nil, err
@@ -61,6 +65,29 @@ func Do(dirs paths.Dirs, req *proto.Request) (*proto.Response, error) {
 		return &resp, &Error{Msg: resp.Error, Code: code}
 	}
 	return &resp, nil
+}
+
+// checkDaemon refuses to talk to whatever answers on the socket unless it runs
+// as this user and is hardened the way a sec daemon is. This stops casual
+// impersonation (a program that took over the socket to collect the store key
+// at the next unlock); a determined process running as the same user can still
+// pass, which the README says.
+func checkDaemon(c net.Conn, dirs paths.Dirs) error {
+	uc, ok := c.(*net.UnixConn)
+	if !ok {
+		return nil
+	}
+	pid, uid, err := procinfo.Peer(uc)
+	if err != nil {
+		return fmt.Errorf("checking the sec daemon: %w", err)
+	}
+	if uid != os.Getuid() {
+		return &Error{Msg: fmt.Sprintf("the process at %s belongs to another user; not talking to it", dirs.Sock), Code: proto.CodeError}
+	}
+	if !procinfo.Hardened(pid) {
+		return &Error{Msg: fmt.Sprintf("the process at %s (pid %d) is not a hardened sec daemon; not talking to it. If it is an old daemon, stop it with `kill %d`", dirs.Sock, pid, pid), Code: proto.CodeError}
+	}
+	return nil
 }
 
 // Running reports whether a daemon answers on the socket, without starting one.

@@ -58,8 +58,10 @@ Sync
                                    settle conflicts; asks on a terminal
 
 Lock and unlock
-  sec init [--from HOST] [--import FILE]
-                                   create a store, or copy one from another machine
+  sec init [--from HOST [--replace]] [--import FILE] [--trust]
+                                   create a store, or copy one from another machine. --replace
+                                   swaps out this machine's store (after a rekey elsewhere);
+                                   --trust accepts the store now in the store directory
   sec unlock [--ttl 8h] [--stdin] [--remote HOST]
                                    unlock with a passphrase or this machine's identity file.
                                    --remote unlocks HOST from here
@@ -67,6 +69,8 @@ Lock and unlock
   sec status                       what sec knows about this machine
   sec recipients [add ...|rm LABEL]
                                    the ways the store can be unlocked (see sec recipients --help)
+  sec rekey                        move the store to a new key, after a passphrase or key may
+                                   have leaked. Other machines then run sec init --from HOST --replace
 
 Audit
   sec log [PATTERN] [--agent A] [--session S] [--since 7d] [-n 50] [-l] [--json]
@@ -83,7 +87,7 @@ Daemon
   sec version
 
 Exit codes: 1 error or not found, 2 the secret's status forbids handing it out
-(INACTIVE), 3 sec is locked.
+(INACTIVE), 3 sec is locked, 4 a sync finished with conflicts left to settle.
 
 Environment: SEC_STORE, SEC_STATE, SEC_CONFIG and SEC_SOCK override where sec keeps
 the store, this machine's state (audit log, socket), its identity file and the
@@ -109,6 +113,7 @@ var commands = map[string]func(paths.Dirs, []string) error{
 	"lock":       cmdLock,
 	"status":     cmdStatus,
 	"recipients": cmdRecipients,
+	"rekey":      cmdRekey,
 	"log":        cmdLog,
 	"daemon":     cmdDaemon,
 	"service":    cmdService,

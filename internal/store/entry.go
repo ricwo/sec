@@ -2,6 +2,7 @@ package store
 
 import (
 	"sort"
+	"strings"
 )
 
 // Entry is the state of one secret, computed from its versions.
@@ -44,6 +45,12 @@ func (e *Entry) DistinctHeads() []*Version {
 	return out
 }
 
+func twinKey(v *Version) string {
+	ps := append([]string{}, v.Parents...)
+	sort.Strings(ps)
+	return strings.Join(ps, ",") + "|" + outcome(v)
+}
+
 func outcome(v *Version) string {
 	if v.Op == OpDelete {
 		return "delete"
@@ -66,6 +73,25 @@ func Build(name string, versions []*Version) *Entry {
 	for _, v := range vs {
 		for _, p := range v.Parents {
 			replaced[p] = true
+		}
+	}
+	// The same change made on two machines (same parents, same outcome) is one
+	// change: replacing either copy replaces both, so the other cannot come back
+	// later as a conflict.
+	twins := map[string][]string{}
+	for _, v := range vs {
+		k := twinKey(v)
+		twins[k] = append(twins[k], v.ID)
+	}
+	for _, ids := range twins {
+		gone := false
+		for _, id := range ids {
+			gone = gone || replaced[id]
+		}
+		if gone {
+			for _, id := range ids {
+				replaced[id] = true
+			}
 		}
 	}
 	var heads []*Version

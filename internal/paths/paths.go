@@ -56,6 +56,15 @@ func (d Dirs) IdentityFile() string { return filepath.Join(d.Config, "identity")
 // AuditDB is this machine's audit log.
 func (d Dirs) AuditDB() string { return filepath.Join(d.State, "audit.db") }
 
+// TrustFile records which store this machine trusts (see store.OpenPinned).
+func (d Dirs) TrustFile() string { return filepath.Join(d.State, "store.json") }
+
+// SeenFile records the versions of store id this machine has verified.
+func (d Dirs) SeenFile(id string) string { return filepath.Join(d.State, "seen-"+id) }
+
+// MachineID is a random id for this machine, to recognise syncing with itself.
+func (d Dirs) MachineIDFile() string { return filepath.Join(d.State, "machine-id") }
+
 // DaemonLog is where an auto-started daemon writes its messages.
 func (d Dirs) DaemonLog() string { return filepath.Join(d.State, "daemon.log") }
 

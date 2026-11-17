@@ -41,3 +41,22 @@ func TestRemoteCommandQuotes(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestPickByTake(t *testing.T) {
+	heads := []proto.VersionInfo{{ID: "new-there", Host: "server"}, {ID: "old-here", Host: "laptop"}}
+	// Fresh conflict: one head was here, the other arrived.
+	if got := pickByTake(heads, map[string]bool{"old-here": true}, "laptop", "remote"); got != "new-there" {
+		t.Fatalf("remote: %q", got)
+	}
+	if got := pickByTake(heads, map[string]bool{"old-here": true}, "laptop", "local"); got != "old-here" {
+		t.Fatalf("local: %q", got)
+	}
+	// Conflict from an earlier sync: both here, so go by host.
+	both := map[string]bool{"new-there": true, "old-here": true}
+	if got := pickByTake(heads, both, "laptop", "remote"); got != "new-there" {
+		t.Fatalf("remote by host: %q", got)
+	}
+	if got := pickByTake(heads, both, "laptop", "local"); got != "old-here" {
+		t.Fatalf("local by host: %q", got)
+	}
+}

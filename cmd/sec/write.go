@@ -37,7 +37,7 @@ func cmdAdd(d paths.Dirs, args []string) error {
 	if value == "" {
 		return errors.New("empty value; nothing stored")
 	}
-	_, err = client.Do(d, &proto.Request{
+	resp, err := client.Do(d, &proto.Request{
 		Op: proto.OpAdd, Name: name, Value: &value, Replace: p.has("replace"),
 		Note: p.str("note"), Section: p.str("section"), Status: p.str("status"),
 	})
@@ -45,7 +45,7 @@ func cmdAdd(d paths.Dirs, args []string) error {
 		return err
 	}
 	verb := "stored"
-	if p.has("replace") {
+	if resp.Message == "updated" {
 		verb = "updated"
 	}
 	say("%s %s %s", green("✓"), verb, bold(name))
@@ -134,9 +134,9 @@ func describeVersion(v proto.VersionInfo, markHead bool) string {
 	case v.ValueFP != "":
 		what = fmt.Sprintf("value %s (%d chars)", v.ValueFP, v.Length)
 	}
-	parts := []string{localTime(v.Time), fmt.Sprintf("%-14s", v.Host), fmt.Sprintf("%-22s", by), shortID(v.ID)}
+	parts := []string{localTime(v.Time), fmt.Sprintf("%-14s", sanitize(v.Host)), fmt.Sprintf("%-22s", sanitize(by)), shortID(v.ID)}
 	if v.Status != "" {
-		parts = append(parts, fmt.Sprintf("%-10s", v.Status))
+		parts = append(parts, fmt.Sprintf("%-10s", sanitize(v.Status)))
 	}
 	if what != "" {
 		parts = append(parts, what)
@@ -144,7 +144,7 @@ func describeVersion(v proto.VersionInfo, markHead bool) string {
 	line := strings.Join(parts, "  ")
 	if v.Note != "" {
 		n, _, _ := strings.Cut(v.Note, " | ")
-		line += "  " + paint(stdoutTTY, "2", n)
+		line += "  " + paint(stdoutTTY, "2", sanitize(n))
 	}
 	if len(v.Parents) > 1 {
 		line += paint(stdoutTTY, "2", "  (settled a conflict)")
@@ -192,7 +192,7 @@ func importFile(d paths.Dirs, file string, replace, dryRun bool) error {
 		return fmt.Errorf("%s: %w", file, err)
 	}
 	var entries []proto.ImportEntry
-	inactive := 0
+	commented := map[string]bool{}
 	for _, e := range parsed.Entries {
 		status := e.Status
 		if e.Commented {
@@ -201,7 +201,7 @@ func importFile(d paths.Dirs, file string, replace, dryRun bool) error {
 			if status != "INACTIVE" && status != "REVOKED" && status != "EXPIRED" {
 				status = "INACTIVE"
 			}
-			inactive++
+			commented[e.Name] = true
 		}
 		if e.Value == "" {
 			warn(fmt.Sprintf("%s has an empty value; skipped", e.Name))
@@ -229,15 +229,44 @@ func importFile(d paths.Dirs, file string, replace, dryRun bool) error {
 		verb = "would import"
 	}
 	say("%s %s from %s: %d added, %d updated, %d unchanged", green("✓"), verb, file, len(r.Added), len(r.Updated), len(r.Same))
-	if inactive > 0 {
-		say(dim(fmt.Sprintf("  %d commented out in the file: stored with their status, never handed out", inactive)))
+	written := 0
+	for _, n := range append(append([]string{}, r.Added...), r.Updated...) {
+		if commented[n] {
+			written++
+		}
 	}
-	if len(r.Differs) > 0 {
-		say(yellow(fmt.Sprintf("  %d already here with a different value or notes, left alone: %s", len(r.Differs), strings.Join(r.Differs, ", "))))
+	if written > 0 {
+		say(dim(fmt.Sprintf("  %d of them commented out in the file: stored as INACTIVE, never handed out", written)))
+	}
+	var retired, other []string
+	for _, n := range r.Differs {
+		if commented[n] || inactiveIn(parsed.Entries, n) {
+			retired = append(retired, n)
+		} else {
+			other = append(other, n)
+		}
+	}
+	if len(retired) > 0 {
+		say(red(fmt.Sprintf("  %d inactive in the file but still active here: %s", len(retired), strings.Join(retired, ", "))))
+		say(dim("  rerun with --replace to retire them, or `sec edit NAME --status INACTIVE`"))
+	}
+	if len(other) > 0 {
+		say(yellow(fmt.Sprintf("  %d already here with a different value or notes, left alone: %s", len(other), strings.Join(other, ", "))))
 		say(dim("  rerun with --replace to take the file's version"))
 	}
 	if !dryRun && len(r.Added)+len(r.Updated) > 0 {
 		syncHint(d)
 	}
 	return nil
+}
+
+// inactiveIn reports whether the file marks name as not to be used.
+func inactiveIn(entries []legacy.Entry, name string) bool {
+	for _, e := range entries {
+		if e.Name == name {
+			st := strings.ToUpper(e.Status)
+			return st == "INACTIVE" || st == "REVOKED" || st == "EXPIRED"
+		}
+	}
+	return false
 }

@@ -51,10 +51,10 @@ func session(t *testing.T, local, remote string) *Session {
 	cr, sw := io.Pipe()
 	sr, cw := io.Pipe()
 	go func() {
-		err := Serve(remote, "remote", sr, sw)
+		err := Serve(remote, "remote", "m-remote", sr, sw)
 		sw.CloseWithError(err)
 	}()
-	s, err := Open(local, "local", cr, cw, cw)
+	s, err := Open(local, "local", "m-local", cr, cw, cw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,8 +174,8 @@ func TestRefusesForeignStoreAndBadPaths(t *testing.T) {
 	other, _ := store.Create(filepath.Join(t.TempDir(), "other"), rcp)
 	cr, sw := io.Pipe()
 	sr, cw := io.Pipe()
-	go func() { sw.CloseWithError(Serve(other.Dir, "remote", sr, sw)) }()
-	if _, err := Open(p.a.Dir, "local", cr, cw, cw); err == nil || !strings.Contains(err.Error(), "different store") {
+	go func() { sw.CloseWithError(Serve(other.Dir, "remote", "m-remote", sr, sw)) }()
+	if _, err := Open(p.a.Dir, "local", "m-local", cr, cw, cw); err == nil || !strings.Contains(err.Error(), "different store") {
 		t.Fatalf("foreign store accepted: %v", err)
 	}
 	for _, bad := range []string{"../x", "keys/A/../../x.sec", "keys/A/notanid.sec", "unlock/UPPER.age", "keys/A B/0.sec", "/etc/passwd"} {
@@ -280,9 +280,9 @@ func TestSyncNeverDeletes(t *testing.T) {
 			t.Fatalf("sync deleted an unlock file in %s", dir)
 		}
 	}
-	// With the store key, the forged marker is recognised and removed.
-	if _, forged, _ := p.a.PruneRevoked(p.k); len(forged) != 1 {
-		t.Fatal("forged marker not detected")
+	// With the store key, the forged marker is recognised and ignored.
+	if pruned, _ := p.a.PruneRevoked(p.k, ""); len(pruned) != 0 {
+		t.Fatal("forged marker pruned an unlock file")
 	}
 }
 

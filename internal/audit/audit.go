@@ -118,6 +118,9 @@ CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events
 	BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
 	BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS events_no_replace BEFORE INSERT ON events
+	WHEN EXISTS (SELECT 1 FROM events WHERE seq = NEW.seq OR id = NEW.id)
+	BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END;
 `
 
 const columns = `seq, id, time, host, request, op, key, version, outcome, detail, reason, value_fp,
@@ -141,7 +144,7 @@ func Open(path string) (*Log, error) {
 		return nil, err
 	}
 	f.Close()
-	dsn := "file:" + path + "?_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=busy_timeout(5000)"
+	dsn := "file:" + path + "?_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=busy_timeout(5000)&_pragma=recursive_triggers(1)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -196,6 +199,7 @@ func (l *Log) Append(events []Event) ([]Event, error) {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	out := make([]Event, len(events))
 	for i, e := range events {
+		normalize(&e)
 		seq++
 		e.Seq, e.Prev = seq, prev
 		if e.ID == "" {
@@ -220,6 +224,16 @@ func (l *Log) Append(events []Event) ([]Event, error) {
 	return out, nil
 }
 
+// normalize replaces invalid UTF-8 in every text field. The hash is computed
+// over a JSON encoding, which would otherwise map different invalid bytes to
+// the same text and let them be swapped undetected.
+func normalize(e *Event) {
+	for _, p := range []*string{&e.ID, &e.Time, &e.Host, &e.Request, &e.Op, &e.Key, &e.Version, &e.Outcome, &e.Detail, &e.Reason, &e.ValueFP,
+		&e.Exe, &e.Cwd, &e.Argv, &e.Parent, &e.Ancestry, &e.Repo, &e.Branch, &e.Agent, &e.AgentVersion, &e.Session, &e.Pane, &e.Env} {
+		*p = strings.ToValidUTF8(*p, "\uFFFD")
+	}
+}
+
 func scanEvent(rows *sql.Rows) (Event, error) {
 	var e Event
 	var start int64
@@ -239,7 +253,8 @@ type Filter struct {
 	Outcome string
 	ValueFP string
 	Since   time.Time
-	Limit   int // newest N; 0 for all
+	Seq     int64 // one row
+	Limit   int   // newest N; 0 for all
 }
 
 // Query returns matching events, oldest first.
@@ -273,6 +288,10 @@ func (l *Log) Query(f Filter) ([]Event, error) {
 	if f.ValueFP != "" {
 		where = append(where, `value_fp = ?`)
 		args = append(args, f.ValueFP)
+	}
+	if f.Seq > 0 {
+		where = append(where, `seq = ?`)
+		args = append(args, f.Seq)
 	}
 	if !f.Since.IsZero() {
 		where = append(where, `time >= ?`)

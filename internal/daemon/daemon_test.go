@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"encoding/json"
 	"io"
 	"log"
 	"os"
@@ -279,14 +280,140 @@ func TestValueBeingAddedIsRedacted(t *testing.T) {
 func TestReplacedStoreLocks(t *testing.T) {
 	f := newFixture(t)
 	f.unlock(t)
+	// sec init on this machine replaces the store and its record.
 	os.RemoveAll(f.dirs.Store)
 	_, rcp, _ := store.GenerateIdentity()
-	if _, err := store.Create(f.dirs.Store, rcp); err != nil {
+	st, err := store.Create(f.dirs.Store, rcp)
+	if err != nil {
 		t.Fatal(err)
 	}
+	store.WritePin(f.dirs.TrustFile(), f.dirs.Store, st.Meta)
 	r := f.do(t, &proto.Request{Op: proto.OpAdd, Name: "A", Value: ptr("a")})
 	if r.OK || r.Code != proto.CodeLocked {
 		t.Fatalf("wrote to a replaced store with the old key: %+v", r)
+	}
+}
+
+func TestRewrittenSecJSONIsIgnored(t *testing.T) {
+	f := newFixture(t)
+	f.unlock(t)
+	f.do(t, &proto.Request{Op: proto.OpAdd, Name: "A", Value: ptr("a")})
+	// Someone with write access to a synced copy points sec.json at their key.
+	_, evil, _ := store.GenerateIdentity()
+	m := *f.s.st.Meta
+	m.Recipient = evil
+	b, _ := json.Marshal(m)
+	os.WriteFile(filepath.Join(f.dirs.Store, "sec.json"), b, 0o600)
+	r := f.do(t, &proto.Request{Op: proto.OpGet, Specs: []string{"A"}})
+	if !r.OK || r.Values[0].Value != "a" {
+		t.Fatalf("lost the trusted store: %+v", r)
+	}
+	if f.s.st.Meta.Recipient == evil {
+		t.Fatal("followed the rewritten sec.json")
+	}
+}
+
+func TestForgedVersionsHaveNoEffect(t *testing.T) {
+	f := newFixture(t)
+	f.unlock(t)
+	f.do(t, &proto.Request{Op: proto.OpAdd, Name: "A", Value: ptr("real")})
+	cur := f.s.entries["A"].Current
+	// A file planted without the store key: a "child" that deletes A.
+	forged := strings.Replace(string(cur.Raw), cur.ID, "01a1e8e3-0000-7000-8000-000000000001", 1)
+	forged = strings.Replace(forged, `"parents":[]`, `"parents":["`+cur.ID+`"]`, 1)
+	forged = strings.Replace(forged, `"op":"set"`, `"op":"delete"`, 1)
+	os.WriteFile(filepath.Join(f.dirs.Store, "keys", "A", "01a1e8e3-0000-7000-8000-000000000001.sec"), []byte(forged), 0o600)
+	g := f.do(t, &proto.Request{Op: proto.OpGet, Specs: []string{"A"}})
+	if !g.OK || g.Values[0].Value != "real" {
+		t.Fatalf("a forged file changed what is served: %+v", g)
+	}
+	if r := f.do(t, &proto.Request{Op: proto.OpEdit, Name: "A", Note: ptr("n")}); !r.OK {
+		t.Fatalf("edit: %s", r.Error)
+	}
+	if c := f.do(t, &proto.Request{Op: proto.OpConflicts}); len(c.Conflicts) != 0 {
+		t.Fatal("forged file made a conflict")
+	}
+}
+
+func TestDeletedHeadIsNoticed(t *testing.T) {
+	f := newFixture(t)
+	f.unlock(t)
+	f.do(t, &proto.Request{Op: proto.OpAdd, Name: "K", Value: ptr("old-compromised")})
+	f.do(t, &proto.Request{Op: proto.OpAdd, Name: "K", Value: ptr("rotated-value"), Replace: true})
+	os.Remove(f.s.entries["K"].Current.Path)
+	r := f.do(t, &proto.Request{Op: proto.OpGet, Specs: []string{"K"}})
+	if r.OK {
+		t.Fatalf("rolled back to %q", r.Values[0].Value)
+	}
+}
+
+func TestMatchIsDoneInDaemon(t *testing.T) {
+	f := newFixture(t)
+	f.unlock(t)
+	f.do(t, &proto.Request{Op: proto.OpAdd, Name: "TOKEN", Value: ptr("leaked-token-value")})
+	f.do(t, &proto.Request{Op: proto.OpGet, Specs: []string{"TOKEN"}})
+	if r := f.do(t, &proto.Request{Op: proto.OpMatch, Value: ptr("7351")}); r.OK {
+		t.Fatal("short values must be refused")
+	}
+	r := f.do(t, &proto.Request{Op: proto.OpMatch, Value: ptr("leaked-token-value")})
+	if !r.OK || len(r.Matches) != 2 {
+		t.Fatalf("matches: %+v", r)
+	}
+}
+
+func TestUnknownCallerGetsNothing(t *testing.T) {
+	f := newFixture(t)
+	f.unlock(t)
+	f.do(t, &proto.Request{Op: proto.OpAdd, Name: "A", Value: ptr("a")})
+	ghost := func() *caller { c := agentCaller(); c.unknown = true; return c }
+	if r := f.s.Handle(&proto.Request{Op: proto.OpGet, Specs: []string{"A"}}, ghost); r.OK {
+		t.Fatal("served a caller that could not be inspected")
+	}
+}
+
+func TestRequestLimits(t *testing.T) {
+	f := newFixture(t)
+	f.unlock(t)
+	f.do(t, &proto.Request{Op: proto.OpAdd, Name: "A", Value: ptr("a")})
+	specs := make([]string, 101)
+	for i := range specs {
+		specs[i] = "A"
+	}
+	if r := f.do(t, &proto.Request{Op: proto.OpGet, Specs: specs}); r.OK {
+		t.Fatal("unbounded request accepted")
+	}
+	if r := f.do(t, &proto.Request{Op: proto.OpRun, Specs: []string{"A", "A"}}); r.OK {
+		t.Fatal("duplicate target accepted")
+	}
+}
+
+func TestStatusFirstWordDecides(t *testing.T) {
+	for _, s := range []string{"INACTIVE (401)", "inactive: rotated", "REVOKED", "Expired 2026"} {
+		if !isRefused(s) {
+			t.Errorf("%q not refused", s)
+		}
+	}
+	for _, s := range []string{"ACTIVE", "", "UNTESTED", "PUBLIC (not INACTIVE)"} {
+		if isRefused(s) {
+			t.Errorf("%q refused", s)
+		}
+	}
+}
+
+func TestPassphraseRedactedAfterUnlock(t *testing.T) {
+	f := newFixture(t)
+	who := func() *caller {
+		c := agentCaller()
+		c.command = "echo 'my long passphrase here' | sec unlock --stdin"
+		return c
+	}
+	f.s.Handle(&proto.Request{Op: proto.OpUnlock, Identity: f.identity, Redact: []string{"my long passphrase here"}}, who)
+	f.s.Handle(&proto.Request{Op: proto.OpList}, who)
+	evs, _ := f.s.log.Query(audit.Filter{})
+	for _, e := range evs {
+		if strings.Contains(e.Parent, "my long passphrase") {
+			t.Fatalf("passphrase in the log: %q", e.Parent)
+		}
 	}
 }
 
