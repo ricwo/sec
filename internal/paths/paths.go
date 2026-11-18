@@ -65,6 +65,13 @@ func (d Dirs) SeenFile(id string) string { return filepath.Join(d.State, "seen-"
 // MachineID is a random id for this machine, to recognise syncing with itself.
 func (d Dirs) MachineIDFile() string { return filepath.Join(d.State, "machine-id") }
 
+// DaemonLock is held by the daemon serving this state directory for as long as
+// it runs.
+func (d Dirs) DaemonLock() string { return filepath.Join(d.State, "daemon.lock") }
+
+// SockLock is held by the daemon serving Sock for as long as it runs.
+func (d Dirs) SockLock() string { return d.Sock + ".lock" }
+
 // DaemonLog is where an auto-started daemon writes its messages.
 func (d Dirs) DaemonLog() string { return filepath.Join(d.State, "daemon.log") }
 

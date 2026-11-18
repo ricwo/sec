@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"filippo.io/age"
+	"golang.org/x/sys/unix"
 
 	"github.com/ricwo/sec/internal/store"
 )
@@ -205,6 +206,28 @@ func TestImportLegacyFile(t *testing.T) {
 	_, errs, _ = a.run("", "import", file)
 	if !strings.Contains(errs, "0 added, 0 updated, 2 unchanged") {
 		t.Fatalf("second import: %s", errs)
+	}
+}
+
+// sec daemon --stop returns only once the daemon has exited. A daemon that
+// still held its locks made the next command's autostart fail.
+func TestStopWaitsForTheDaemonToExit(t *testing.T) {
+	a := newMachine(t)
+	a.ok(pass, "init", "--stdin")
+	for round := 0; round < 5; round++ {
+		a.ok("", "daemon", "--stop")
+		for _, lock := range []string{filepath.Join(a.root, "state", "daemon.lock"), filepath.Join(a.root, "s.sock.lock")} {
+			f, err := os.OpenFile(lock, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+			f.Close()
+			if err != nil {
+				t.Fatalf("round %d: %s still held after daemon --stop", round, filepath.Base(lock))
+			}
+		}
+		a.ok(pass, "unlock", "--stdin")
 	}
 }
 
