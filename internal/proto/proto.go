@@ -65,7 +65,7 @@ const (
 	CodeError    = 1
 	CodeRefused  = 2 // the secret exists but may not be served (INACTIVE)
 	CodeLocked   = 3
-	CodeNotFound = 1 // same as the original sec, which scripts rely on
+	CodeNotFound = 1 // same as CodeError; scripts rely on it
 )
 
 // Response is sent by the daemon.

@@ -1,6 +1,6 @@
-// Package legacy reads .env files: plain ones, and the annotated format of the
-// original sec, where a status comment above a group of variables describes them
-// and section headers group them:
+// Package legacy reads .env files: plain ones, and an annotated format where a
+// status comment above a group of variables describes them and section headers
+// group them:
 //
 //	# ===== openai =====
 //
