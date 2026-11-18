@@ -208,6 +208,24 @@ func TestImportLegacyFile(t *testing.T) {
 	}
 }
 
+func TestInitImportsTheNamedFile(t *testing.T) {
+	a := newMachine(t)
+	// A .env file where a default location would be; sec must not read it.
+	a.env = append(a.env, "HOME="+a.root)
+	os.MkdirAll(filepath.Join(a.root, ".secrets"), 0o700)
+	os.WriteFile(filepath.Join(a.root, ".secrets", ".env"), []byte("HOME_KEY=h\n"), 0o600)
+	file := filepath.Join(a.root, "app.env")
+	os.WriteFile(file, []byte("OPENAI_API_KEY=sk-1\n"), 0o600)
+	a.ok(pass, "init", "--stdin", "--import", file)
+	if got := a.ok("", "get", "OPENAI_API_KEY"); got != "sk-1" {
+		t.Fatalf("got %q", got)
+	}
+	a.code(1, "", "get", "HOME_KEY")
+	if errs := a.code(1, "", "import"); !strings.Contains(errs, "usage: sec import FILE") {
+		t.Fatalf("import without a file: %s", errs)
+	}
+}
+
 func TestForgedRemovalInBackupDoesNotLockOut(t *testing.T) {
 	a := newMachine(t)
 	a.ok(pass, "init", "--stdin")

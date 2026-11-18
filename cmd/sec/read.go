@@ -22,7 +22,7 @@ func cmdLs(d paths.Dirs, args []string) error {
 	}
 	req := &proto.Request{Op: proto.OpList, Long: p.has("long")}
 	if len(p.pos) > 0 {
-		req.Pattern = p.pos[0] // like the original sec, extra words are ignored
+		req.Pattern = p.pos[0] // extra words are ignored
 	}
 	resp, err := client.Do(d, req)
 	if err != nil {

@@ -23,7 +23,7 @@ func TestAppendQueryVerify(t *testing.T) {
 	l, _ := open(t)
 	_, err := l.Append([]Event{
 		{Host: "h", Request: "r1", Op: "run", Key: "SLACK_TOKEN", Outcome: OK, Agent: "claude-code", Session: "abc-1", PeerPID: 1, PeerUID: 1000},
-		{Host: "h", Request: "r1", Op: "run", Key: "SLACK_COOKIE_D", Outcome: OK, Agent: "claude-code", Session: "abc-1", PeerPID: 1, PeerUID: 1000},
+		{Host: "h", Request: "r1", Op: "run", Key: "SLACK_WEBHOOK_URL", Outcome: OK, Agent: "claude-code", Session: "abc-1", PeerPID: 1, PeerUID: 1000},
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -27,7 +27,7 @@ From source (Go 1.26 or later): `make install` (into `~/.local/bin`), or `go ins
 ## Start
 
 ```sh
-sec init                      # choose a passphrase; offers to import ~/.secrets/.env
+sec init                      # choose a passphrase (--import FILE also imports a .env file)
 sec ls                        # names, statuses, notes; never values
 pbpaste | sec add NEWVENDOR_API_KEY --note "read-only, expires 2027-01"
 sec service install           # keep the daemon running (systemd user unit or launchd agent)
@@ -178,8 +178,6 @@ tail -n +4 keys/OPENAI_API_KEY/<id>.sec | age -d -i store.key   # {"value":"…"
 ## Moving from a `.env` file
 
 `sec import FILE` reads any `.env` file the way python-dotenv 1.2 does (without `${…}` expansion). A status line such as `# ACTIVE (200) | note` directly above a group of variables becomes their status and note; other comments are never kept, since they often hold old values. `# ===== name =====` headers become sections, and commented-out variables (`# NAME=…`, `#NAME=…`) are stored as INACTIVE and never handed out. Importing twice changes nothing, and secrets changed or deleted here since are left alone; `--replace` takes the file's version.
-
-The commands and exit codes of the original shell `sec` (`get`, `run` with `TARGET=NAME`, `env`, `ls -l`, `add --note --section --replace`, `push`) work as before.
 
 ## Status
 
