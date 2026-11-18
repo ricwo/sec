@@ -99,7 +99,7 @@ func Run(dirs paths.Dirs, version string, logger *log.Logger) error {
 	if err := os.MkdirAll(dirs.State, 0o700); err != nil {
 		return err
 	}
-	lock, err := os.OpenFile(filepath.Join(dirs.State, "daemon.lock"), os.O_RDWR|os.O_CREATE, 0o600)
+	lock, err := os.OpenFile(dirs.DaemonLock(), os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return err
 	}
@@ -112,7 +112,7 @@ func Run(dirs paths.Dirs, version string, logger *log.Logger) error {
 	}
 	// One daemon per socket too, whatever its state directory: a second one
 	// must not take over the socket a running daemon serves.
-	sockLock, err := os.OpenFile(dirs.Sock+".lock", os.O_RDWR|os.O_CREATE, 0o600)
+	sockLock, err := os.OpenFile(dirs.SockLock(), os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return err
 	}
