@@ -112,17 +112,8 @@ func cmdInit(d paths.Dirs, args []string) error {
 		return err
 	}
 	say("%s store created and unlocked", green("✓"))
-	file := ""
 	if f := p.str("import"); f != nil {
-		file = *f
-	} else if home, err := os.UserHomeDir(); err == nil {
-		legacyFile := filepath.Join(home, ".secrets", ".env")
-		if _, err := os.Stat(legacyFile); err == nil && interactive() && confirm(fmt.Sprintf("Import the secrets in %s?", legacyFile), true) {
-			file = legacyFile
-		}
-	}
-	if file != "" {
-		if err := importFile(d, file, false, false); err != nil {
+		if err := importFile(d, *f, false, false); err != nil {
 			return err
 		}
 	}

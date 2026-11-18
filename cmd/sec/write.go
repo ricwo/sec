@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/ricwo/sec/internal/client"
@@ -169,17 +168,10 @@ func cmdImport(d paths.Dirs, args []string) error {
 	if err != nil {
 		return err
 	}
-	if len(p.pos) > 1 {
-		return errors.New("usage: sec import [FILE] [--replace] [-n]")
+	if len(p.pos) != 1 {
+		return errors.New("usage: sec import FILE [--replace] [-n]")
 	}
-	file := ""
-	if len(p.pos) == 1 {
-		file = p.pos[0]
-	} else {
-		home, _ := os.UserHomeDir()
-		file = filepath.Join(home, ".secrets", ".env")
-	}
-	return importFile(d, file, p.has("replace"), p.has("dry-run"))
+	return importFile(d, p.pos[0], p.has("replace"), p.has("dry-run"))
 }
 
 func importFile(d paths.Dirs, file string, replace, dryRun bool) error {

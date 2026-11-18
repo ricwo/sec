@@ -45,8 +45,8 @@ Change secrets
                                    change a secret's notes or status, keeping its value
   sec rm NAME                      delete a secret (its history is kept)
   sec history NAME                 every version: when, where and by whom (never values)
-  sec import [FILE] [--replace] [-n]
-                                   import a .env file (default ~/.secrets/.env)
+  sec import FILE [--replace] [-n]
+                                   import a .env file
 
 Sync
   sec sync [HOST|DIR...] [-n] [--take local|remote] [--init]
