@@ -3,13 +3,17 @@ package client
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/ricwo/sec/internal/paths"
 	"github.com/ricwo/sec/internal/procinfo"
@@ -206,10 +210,41 @@ func fileExists(p string) bool {
 }
 
 // Stop asks a running daemon to exit.
+//
+// It returns once the daemon has exited. The daemon answers before it releases
+// its locks, and a daemon started in between finds them taken and exits, which
+// left the next command (or a service started right after) with no daemon.
 func Stop(dirs paths.Dirs) error {
 	if !Running(dirs) {
 		return nil
 	}
-	_, err := Do(dirs, &proto.Request{Op: proto.OpShutdown})
-	return err
+	if _, err := Do(dirs, &proto.Request{Op: proto.OpShutdown}); err != nil {
+		return err
+	}
+	for _, lock := range []string{dirs.SockLock(), dirs.DaemonLock()} {
+		if err := waitReleased(lock, 5*time.Second); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// waitReleased waits until no process holds the lock file at path.
+func waitReleased(path string, timeout time.Duration) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	deadline := time.Now().Add(timeout)
+	for unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB) != nil {
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the sec daemon did not exit within %s", timeout)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return unix.Flock(int(f.Fd()), unix.LOCK_UN)
 }
