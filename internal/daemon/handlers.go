@@ -40,18 +40,6 @@ func init() {
 	}
 }
 
-// Statuses whose values are kept for the record but never handed out.
-var refused = map[string]bool{"INACTIVE": true, "REVOKED": true, "EXPIRED": true}
-
-// isRefused reports whether a status forbids handing the value out. Statuses
-// are free text ("INACTIVE (401)", "revoked: leaked"); the first word decides.
-func isRefused(status string) bool {
-	f := strings.FieldsFunc(strings.ToUpper(status), func(r rune) bool {
-		return !(r >= 'A' && r <= 'Z')
-	})
-	return len(f) > 0 && refused[f[0]]
-}
-
 const lockedMsg = "sec is locked. Unlock it in a terminal with `sec unlock` (an agent should ask its user to do this)"
 
 func (s *Server) status(req *proto.Request, _ *caller) *proto.Response {
@@ -210,7 +198,7 @@ func (s *Server) list(req *proto.Request, c *caller) *proto.Response {
 		if e.Deleted() {
 			continue
 		}
-		it := proto.Item{Name: name, Conflict: e.Conflict, Updated: e.Current.Time.UTC().Format(time.RFC3339), Host: e.Current.Host, By: e.Current.By}
+		it := proto.Item{Name: name, Conflict: e.Conflict, Updated: e.Current.Time.UTC().Format(time.RFC3339), Host: e.Current.Host, By: e.Current.By, Version: e.Current.ID}
 		if b := e.Current.Body; b != nil {
 			it.Status, it.Section, it.Note = b.Status, b.Section, b.Note
 		} else if s.keys == nil {
@@ -303,7 +291,7 @@ func (s *Server) values(req *proto.Request, c *caller) *proto.Response {
 			if failure == nil {
 				failure = fail(proto.CodeError, "%s could not be decrypted; see `sec status`", w.name)
 			}
-		case isRefused(e.Current.Body.Status):
+		case proto.Refused(e.Current.Body.Status):
 			ev.Outcome, ev.Detail, ev.Version = audit.Denied, "status "+e.Current.Body.Status, e.Current.ID
 			if failure == nil {
 				failure = fail(proto.CodeRefused, "%s is %s, so sec will not hand it out. `sec history %s` shows what happened; `sec edit %s --status ACTIVE` re-enables it", w.name, e.Current.Body.Status, w.name, w.name)
@@ -392,6 +380,11 @@ func (s *Server) put(req *proto.Request, c *caller) *proto.Response {
 		}
 		if cur.Current.Body == nil {
 			return fail(proto.CodeError, "%s cannot be read; see `sec status`", name)
+		}
+		if req.IfVersion != "" && req.IfVersion != cur.Current.ID {
+			resp := fail(proto.CodeError, "%s was changed since you looked at it, so nothing was saved", name)
+			resp.Changed = true
+			return resp
 		}
 		body = *cur.Current.Body
 	case proto.OpRemove:

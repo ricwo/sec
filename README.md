@@ -59,6 +59,14 @@ sec history OPENAI_API_KEY    # every version: when, on which machine, by which 
 sec rm OLD_TOKEN              # a deletion is a version too; history stays
 ```
 
+## In a browser
+
+`sec ui` opens a page to manage secrets: search and filter them, edit notes and statuses, retire keys nobody uses, see each one's history, settle conflicts, sync, and read the audit log.
+
+The page never shows a value. **Copy** has sec put the value on the clipboard, and take it off again after 30 seconds (`--clear-after`). To add a secret or replace a value, copy it first; sec stores what is on the clipboard, and the page only tells you how many characters that is. On macOS copied values stay on this machine and are marked so that clipboard managers which honour the marker skip them. On Linux this needs `wl-clipboard`, `xclip` or `xsel`.
+
+`sec ui` runs until Ctrl-C, or half an hour without use. Unlocking stays in the terminal, so the passphrase never reaches a browser.
+
 ## For agents
 
 Give your agents these rules (as a skill, an `AGENTS.md` entry, or a system prompt):
@@ -154,9 +162,11 @@ sec runs as you, beside agents that run as you. Within that, it does what it can
 - **Synced copies cannot be turned against you.** Each version carries a MAC keyed by the store key, and only versions that verify count: a file planted by someone who can write to a synced folder or backup, but has no key, has no effect beyond a line in `sec status`. Each machine records which store it trusts the first time it uses it (`store.json` in its state directory), so a rewritten `sec.json` cannot swap in another key, and which versions it has seen, so a deleted or damaged newest version makes reads fail instead of quietly serving the previous value. While sec is locked, listings and sync reports rely on headers that cannot be checked yet.
 - **Accountability.** Every request is logged with its caller before a value leaves the daemon; values are not handed to a caller the daemon cannot inspect.
 
+- **The browser page sees no values.** `sec ui` listens on 127.0.0.1 only. It answers only its own page (so no website or other local server can send it requests, or rebind a name to it), only with a session key that the link it opens is exchanged for once, and the key is never in a cookie. Every copy and change goes through the daemon and the log, and is printed in the terminal.
+
 It does not stop a process running as you from asking the daemon for a secret, exactly as an agent does. Attribution says which agent asked; it cannot prove it, since a process can set any environment variable and code an agent runs (including a package's install script) has the agent among its parents ("verified" means the agent's own executable is among them). A secret handed to a command with `sec run` sits in that command's environment, readable by other processes of the same user while it runs.
 
-Nor can it keep the store key from a determined process running as you at the moment you unlock: such a process can read your terminal, or stop the daemon and stand in for it. sec makes this harder (the commands that handle the passphrase or key are themselves non-dumpable, and they refuse to talk to anything at the socket that is not hardened like the daemon), but on a machine where you do not trust everything that runs as you, run sec under a separate account. Treat the log as evidence, and keep the secrets an agent can reach to the ones it needs.
+Nor can it keep the store key from a determined process running as you at the moment you unlock: such a process can read your terminal, or stop the daemon and stand in for it. sec makes this harder (the commands that handle the passphrase or key are themselves non-dumpable, and they refuse to talk to anything at the socket that is not hardened like the daemon), but on a machine where you do not trust everything that runs as you, run sec under a separate account. Browser extensions that may read every page can read the names and notes in `sec ui`, and could press its buttons: copy a value, then read the clipboard if they are allowed to. Such an extension, or a process running as you that got hold of the session key, would show up in the log as `sec ui`. Treat the log as evidence, and keep the secrets an agent can reach to the ones it needs.
 
 ## Files
 

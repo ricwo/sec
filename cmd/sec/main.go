@@ -38,6 +38,8 @@ Use secrets (values never appear in listings or logs)
   sec env SPEC...                  print export lines, for eval "$(sec env ...)"
   get, run and env take --reason TEXT, which goes into the audit log
 
+  sec ui [--no-open]               manage secrets in a browser window (never shows values)
+
 Change secrets
   sec add NAME [--note T] [--section S] [--status S] [--replace]
                                    store a value from stdin, or a hidden prompt on a terminal
@@ -115,6 +117,7 @@ var commands = map[string]func(paths.Dirs, []string) error{
 	"recipients": cmdRecipients,
 	"rekey":      cmdRekey,
 	"log":        cmdLog,
+	"ui":         cmdUI,
 	"daemon":     cmdDaemon,
 	"service":    cmdService,
 	"path": func(d paths.Dirs, args []string) error {
@@ -168,8 +171,9 @@ type exitError struct {
 
 func (e *exitError) Error() string { return e.msg }
 
-func die(err error) {
-	code := 1
+// failure returns an error's message, without "sec: ", and its exit code.
+func failure(err error) (msg string, code int) {
+	code = 1
 	var ce *client.Error
 	var ee *exitError
 	switch {
@@ -178,8 +182,13 @@ func die(err error) {
 	case errors.As(err, &ee):
 		code = ee.code
 	}
-	if msg := err.Error(); msg != "" {
-		fmt.Fprintln(os.Stderr, "sec: "+strings.TrimPrefix(msg, "sec: "))
+	return strings.TrimPrefix(err.Error(), "sec: "), code
+}
+
+func die(err error) {
+	msg, code := failure(err)
+	if msg != "" {
+		fmt.Fprintln(os.Stderr, "sec: "+msg)
 	}
 	os.Exit(code)
 }

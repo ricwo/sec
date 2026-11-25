@@ -2,6 +2,8 @@
 // one JSON request and one JSON response per connection on a Unix socket.
 package proto
 
+import "strings"
+
 // Request is sent by the client.
 type Request struct {
 	Op string `json:"op"`
@@ -32,6 +34,10 @@ type Request struct {
 	// Heads are the conflicting versions the user was shown; resolve refuses
 	// if they changed since.
 	Heads []string `json:"heads,omitempty"`
+
+	// IfVersion makes an edit conditional: it is refused (Response.Changed) if
+	// this is no longer the secret's current version.
+	IfVersion string `json:"if_version,omitempty"`
 
 	Reason  string        `json:"reason,omitempty"`
 	Entries []ImportEntry `json:"entries,omitempty"`
@@ -84,6 +90,8 @@ type Response struct {
 	Matches   []Match       `json:"matches,omitempty"`
 	Version   string        `json:"version,omitempty"`
 	Message   string        `json:"message,omitempty"`
+	// Changed is set when a request was refused because of IfVersion.
+	Changed bool `json:"changed,omitempty"`
 }
 
 // KV is one value handed out, under the name the caller asked for.
@@ -103,6 +111,7 @@ type Item struct {
 	Updated  string `json:"updated,omitempty"`
 	Host     string `json:"host,omitempty"`
 	By       string `json:"by,omitempty"`
+	Version  string `json:"version,omitempty"` // id of the current version
 }
 
 // VersionInfo describes one version without its value. ValueFP is a short keyed
@@ -172,4 +181,16 @@ type ImportResult struct {
 	Updated []string `json:"updated,omitempty"`
 	Same    []string `json:"same,omitempty"`
 	Differs []string `json:"differs,omitempty"`
+}
+
+// Statuses whose values are kept for the record but never handed out.
+var refused = map[string]bool{"INACTIVE": true, "REVOKED": true, "EXPIRED": true}
+
+// Refused reports whether a status forbids handing the value out. Statuses
+// are free text ("INACTIVE (401)", "revoked: leaked"); the first word decides.
+func Refused(status string) bool {
+	f := strings.FieldsFunc(strings.ToUpper(status), func(r rune) bool {
+		return !(r >= 'A' && r <= 'Z')
+	})
+	return len(f) > 0 && refused[f[0]]
 }

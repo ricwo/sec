@@ -134,10 +134,7 @@ func printEvent(e audit.Event, long bool) {
 	case audit.Locked, audit.NotFound:
 		outcome = paint(stdoutTTY, "33", outcome)
 	}
-	where := shortPath(e.Repo)
-	if where == "" {
-		where = shortPath(e.Cwd)
-	}
+	where := eventPath(e)
 	if e.Branch != "" {
 		where += " (" + e.Branch + ")"
 	}
@@ -209,19 +206,25 @@ func logUnused(d paths.Dirs, lg *audit.Log, since string) error {
 		}
 	}
 	sort.Strings(names)
-	first, _ := lg.Query(audit.Filter{Limit: 0})
+	first, _ := lg.Start()
 	start := t
-	if len(first) > 0 {
-		if ft, err := time.Parse(time.RFC3339Nano, first[0].Time); err == nil && ft.After(t) {
-			start = ft
-			say(dim(fmt.Sprintf("The log starts %s, so this covers less than %s.", ft.Local().Format("2006-01-02"), since)))
-		}
+	if ft, err := time.Parse(time.RFC3339Nano, first); err == nil && ft.After(t) {
+		start = ft
+		say(dim(fmt.Sprintf("The log starts %s, so this covers less than %s.", ft.Local().Format("2006-01-02"), since)))
 	}
 	say("%s not handed out since %s:", plural(len(names), "secret", "secrets"), start.Local().Format("2006-01-02"))
 	for _, n := range names {
 		fmt.Println(n)
 	}
 	return nil
+}
+
+// eventPath is where a request came from: the repository, or the directory.
+func eventPath(e audit.Event) string {
+	if e.Repo != "" {
+		return shortPath(e.Repo)
+	}
+	return shortPath(e.Cwd)
 }
 
 // parseSince accepts durations (90m, 24h, 7d, 2w) and dates (2026-11-01).
@@ -253,15 +256,18 @@ func readValue(prompt string) (string, error) {
 	return readStdin()
 }
 
+const maxValue = 1 << 20
+
+var errValueTooLarge = fmt.Errorf("the value is larger than %d bytes; sec stores keys and tokens, not files", maxValue)
+
 // readStdin reads a value from stdin, without its trailing newline.
 func readStdin() (string, error) {
-	const limit = 1 << 20
-	b, err := io.ReadAll(io.LimitReader(os.Stdin, limit+1))
+	b, err := io.ReadAll(io.LimitReader(os.Stdin, maxValue+1))
 	if err != nil {
 		return "", err
 	}
-	if len(b) > limit {
-		return "", fmt.Errorf("the value is larger than %d bytes; sec stores keys and tokens, not files", limit)
+	if len(b) > maxValue {
+		return "", errValueTooLarge
 	}
 	return strings.TrimRight(string(b), "\r\n"), nil
 }
