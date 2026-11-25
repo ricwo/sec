@@ -1,12 +1,11 @@
-import {useMemo, useRef, useState} from 'react';
+import {useEffect, useMemo, useRef, useState} from 'react';
 import {Button} from '@astryxdesign/core/Button';
-import {Drawer} from '@astryxdesign/core/Drawer';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {HStack} from '@astryxdesign/core/HStack';
 import {Icon} from '@astryxdesign/core/Icon';
 import {IconButton} from '@astryxdesign/core/IconButton';
-import {Layout, LayoutContent, LayoutHeader, LayoutPanel} from '@astryxdesign/core/Layout';
 import {Link} from '@astryxdesign/core/Link';
+import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {Selector} from '@astryxdesign/core/Selector';
 import {StackItem} from '@astryxdesign/core/Stack';
 import {
@@ -20,117 +19,125 @@ import {
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import {Timestamp} from '@astryxdesign/core/Timestamp';
-import {Token} from '@astryxdesign/core/Token';
+import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
 import {VStack} from '@astryxdesign/core/VStack';
 import {useHotkeys, useMediaQuery} from '@astryxdesign/core/hooks';
-import {type Item} from './api';
+import type {Item} from './api';
 import {useCopy} from './copy';
+import {Overview, type Task} from './Overview';
 import {PasteDialog} from './PasteDialog';
 import {SecretPanel} from './SecretPanel';
-import {onContentLine, openOnClick} from './table';
+import {isUnverified, StatusToken} from './StatusToken';
+import {onContentLine, rows as rowPlugin, showSelectedRow, step} from './table';
+import {useIsWide, Workspace} from './Workspace';
 
 type Row = Item & Record<string, unknown>;
 
-const day = 86_400_000;
-const unusedAfter = 90 * day;
+const unusedAfter = 90 * 86_400_000;
 
-type Show = 'all' | 'active' | 'retired' | 'unused' | 'conflict';
+export type Show = 'all' | 'conflict' | 'unverified' | 'unused' | 'retired';
 
-function StatusToken({item}: {item: Item}) {
-  if (item.conflict) {
-    return <Token size="sm" color="yellow" label="Conflict" />;
-  }
-  const isUnknown = !item.status || item.status.startsWith('(');
-  const color = isUnknown || item.retired ? 'gray' : item.status === 'ADDED' ? 'blue' : 'green';
-  return <Token size="sm" color={color} label={item.status || 'None'} />;
-}
+const matches: Record<Show, (i: Item) => boolean> = {
+  all: () => true,
+  conflict: i => !!i.conflict,
+  unverified: isUnverified,
+  unused: i => !i.retired && (!i.last_used || Date.parse(i.last_used) < Date.now() - unusedAfter),
+  retired: i => !!i.retired,
+};
+
+const bySection = (a: Item, b: Item) =>
+  (a.section ?? '').localeCompare(b.section ?? '') || a.name.localeCompare(b.name);
 
 export function Secrets({
   items,
   logStart,
   isLocked,
+  host,
+  show,
+  setShow,
   reload,
   fail,
 }: {
   items: Item[];
   logStart?: string;
   isLocked: boolean;
+  host: string;
+  show: Show;
+  setShow: (show: Show) => void;
   reload: () => Promise<void>;
   fail: (err: unknown) => string;
 }) {
   const [query, setQuery] = useState('');
-  const [show, setShow] = useState<Show>('all');
-  const [section, setSection] = useState<string | null>(null);
   const [selected, setSelected] = useState<string>();
   const [adding, setAdding] = useState(false);
   const search = useRef<HTMLInputElement>(null);
-  // Wide: table and panel side by side. Narrow: the panel slides over the table.
-  const isNarrow = useMediaQuery('(max-width: 1024px)');
+  const isWide = useIsWide();
+  const isRoomy = useMediaQuery('(min-width: 1600px)'); // the longest names fit
+  const isMedium = useMediaQuery('(min-width: 900px)');
+  const hasNotes = useMediaQuery('(min-width: 1040px)');
   const isSmall = useMediaQuery('(max-width: 640px)');
   const copy = useCopy(fail);
-
-  useHotkeys([
-    {keys: 'mod+k', onPress: () => search.current?.focus(), allowInInputs: true},
-    {keys: 'escape', onPress: () => setSelected(undefined), isDisabled: adding || isNarrow},
-  ]);
 
   const sections = useMemo(
     () => [...new Set(items.map(i => i.section).filter((s): s is string => !!s))].sort(),
     [items],
   );
-  // The log may be younger than 90 days; then it says less, and the page says so.
-  const logged = logStart ? Date.parse(logStart) : Date.now();
-  const isLogYoung = logged > Date.now() - unusedAfter;
-  const since = new Date(logged).toLocaleDateString();
-  const shows: Record<Show, string> = {
-    all: 'All secrets',
-    active: 'In use',
-    retired: 'Retired',
-    unused: isLogYoung ? `Not used since ${since}` : 'Not used in 90 days',
-    conflict: 'In conflict',
-  };
-  const rows = useMemo(() => {
+  const found = useMemo(() => {
     const words = query.toLowerCase().split(/\s+/).filter(Boolean);
     return items.filter(i => {
       const hay = `${i.name} ${i.section ?? ''} ${i.status ?? ''} ${i.note ?? ''}`.toLowerCase();
-      if (!words.every(w => hay.includes(w)) || (section && i.section !== section)) {
-        return false;
-      }
-      switch (show) {
-        case 'active':
-          return !i.retired;
-        case 'retired':
-          return !!i.retired;
-        case 'unused':
-          return !i.retired && (!i.last_used || Date.parse(i.last_used) < Date.now() - unusedAfter);
-        case 'conflict':
-          return !!i.conflict;
-      }
-      return true;
-    }) as Row[];
-  }, [items, query, show, section]);
+      return words.every(w => hay.includes(w));
+    });
+  }, [items, query]);
+  const rows = useMemo(() => found.filter(matches[show]) as Row[], [found, show]);
 
   const {sortedData, sortConfig} = useTableSortableState<Row>({
     data: rows,
-    defaultSort: [{sortKey: 'name', direction: 'ascending'}],
+    defaultSort: [{sortKey: 'section', direction: 'ascending'}],
     comparators: {
+      section: bySection,
+      status: (a, b) => (a.status ?? '').localeCompare(b.status ?? '') || bySection(a, b),
       last_used: (a, b) => (a.last_used ?? '').localeCompare(b.last_used ?? ''),
-      section: (a, b) => (a.section ?? '').localeCompare(b.section ?? '') || a.name.localeCompare(b.name),
     },
   });
-  const sortable = useTableSortable<Row>(sortConfig);
-  const rowClick = openOnClick<Row>(i => setSelected(i.name), i => i.name === selected);
+  const sortable = useTableSortable<Row>({...sortConfig, allowUnsortedState: false});
 
-  const current = items.find(i => i.name === selected);
+  // Sorted by section, each section is named once, beside its first secret.
+  const isGrouped = sortConfig.sort[0]?.sortKey === 'section';
+  const firsts = useMemo(() => {
+    const out = new Set<string>();
+    sortedData.forEach((r, n) => {
+      if (n === 0 || r.section !== sortedData[n - 1]!.section) {
+        out.add(r.name);
+      }
+    });
+    return out;
+  }, [sortedData]);
+
+  const move = (by: 1 | -1) => {
+    const next = step(sortedData, r => r.name === selected, by);
+    if (next) {
+      setSelected(next.name);
+      showSelectedRow();
+    }
+  };
+  useHotkeys([
+    {keys: 'mod+k', onPress: () => search.current?.focus(), allowInInputs: true},
+    {keys: 'down', onPress: () => move(1), isDisabled: adding || !isWide},
+    {keys: 'up', onPress: () => move(-1), isDisabled: adding || !isWide},
+    {keys: 'escape', onPress: () => setSelected(undefined), isDisabled: adding || !isWide},
+  ]);
+
   const columns: TableColumn<Row>[] = [
     {
       key: 'name',
       header: 'Name',
-      width: proportional(3),
+      width: hasNotes ? pixel(isRoomy ? 316 : 290) : proportional(1),
       sortable: true,
       renderCell: i => (
         <Link
           type="code"
+          size="sm"
           color={i.retired ? 'secondary' : 'primary'}
           onClick={() => setSelected(i.name)}
           isStandalone
@@ -142,189 +149,221 @@ export function Secrets({
     {
       key: 'status',
       header: 'Status',
-      width: pixel(160),
+      width: pixel(124),
       sortable: true,
       renderCell: i => <StatusToken item={i} />,
     },
   ];
-  // With the panel open there is room for the name and status only.
-  if (!current || isNarrow) {
-    if (!isNarrow) {
-      columns.push(
-        {
-          key: 'section',
-          header: 'Section',
-          width: pixel(140),
-          sortable: true,
-          renderCell: i => (
-            <Text color="secondary" maxLines={1}>
-              {i.section}
-            </Text>
-          ),
-        },
-        {
-          key: 'note',
-          header: 'Note',
-          width: proportional(4),
-          renderCell: i => (
-            <Text color="secondary" maxLines={1}>
-              {i.note}
-            </Text>
-          ),
-        },
-      );
-    }
-    if (!isSmall) {
-      columns.push({
-        key: 'last_used',
-        header: 'Last used',
-        width: pixel(140),
-        sortable: true,
-        renderCell: i =>
-          i.last_used ? (
-            <Timestamp value={i.last_used} />
-          ) : (
-            <Text type="supporting" color="secondary">
-              Not logged
-            </Text>
-          ),
-      });
-    }
+  if (isMedium) {
+    columns.unshift({
+      key: 'section',
+      header: 'Section',
+      width: pixel(128),
+      sortable: true,
+      renderCell: i =>
+        (!isGrouped || firsts.has(i.name)) && (
+          <Text size="sm" weight={isGrouped ? 'medium' : 'normal'} color={isGrouped ? 'primary' : 'secondary'} maxLines={1}>
+            {i.section}
+          </Text>
+        ),
+    });
+  }
+  if (hasNotes) {
+    columns.splice(2, 0, {
+      key: 'note',
+      header: 'Note',
+      width: proportional(1),
+      renderCell: i => (
+        <Text size="sm" color="secondary" maxLines={1}>
+          {i.note}
+        </Text>
+      ),
+    });
+  }
+  if (!isSmall) {
+    columns.push({
+      key: 'last_used',
+      header: 'Used',
+      width: pixel(92),
+      sortable: true,
+      renderCell: i => i.last_used && <Timestamp value={i.last_used} format="relative_short" />,
+    });
   }
   columns.push({
     key: 'copy',
-    header: '',
-    width: pixel(88),
+    header: <VisuallyHidden>Copy</VisuallyHidden>,
+    width: pixel(72),
+    align: 'end',
     renderCell: i => (
       <IconButton
         label={`Copy the value of ${i.name}`}
         tooltip="Copy value"
         variant="ghost"
         size="sm"
-        icon={<Icon icon="copy" />}
+        icon={<Icon icon="copy" size="sm" color="secondary" />}
         isDisabled={isLocked || !!i.retired}
         clickAction={() => copy(i.name)}
       />
     ),
   });
 
-  const panel = current && (
-    <SecretPanel
-      key={current.name}
-      item={current}
-      logStart={logStart}
-      isLocked={isLocked}
-      onClose={() => setSelected(undefined)}
-      reload={reload}
-      fail={fail}
-    />
-  );
-  const isFiltered = query !== '' || show !== 'all' || section !== null;
+  const logged = logStart ? new Date(logStart) : new Date();
+  const isLogYoung = logged.getTime() > Date.now() - unusedAfter;
+  const unusedSince = isLogYoung ? `since ${logged.toLocaleDateString()}` : 'in 90 days';
+  const count = (s: Show) => items.filter(matches[s]).length;
+  const labels: Record<Show, string> = {
+    all: 'All',
+    conflict: 'Conflicts',
+    unverified: 'Unverified',
+    unused: 'Not used',
+    retired: 'Retired',
+  };
+  const choices = (Object.keys(labels) as Show[]).filter(s => s === 'all' || s === show || count(s) > 0);
+  const choice = (s: Show) => `${labels[s]} ${found.filter(matches[s]).length}`;
+  // The last conflict is settled, the last key verified: back to all of them.
+  const isDone = show !== 'all' && count(show) === 0;
+  useEffect(() => {
+    if (isDone) {
+      setShow('all');
+    }
+  }, [isDone, setShow]);
+
+  const tasks: Task[] = [
+    {show: 'conflict' as const, label: 'Conflicts', description: 'Changed on two machines'},
+    {show: 'unverified' as const, label: 'Unverified', description: 'Nobody has said whether they work'},
+    {show: 'unused' as const, label: 'Not used', description: `Nobody asked for them ${unusedSince}`},
+  ]
+    .map(t => ({...t, count: count(t.show), onClick: () => setShow(t.show)}))
+    .filter(t => t.count > 0);
+
+  const current = items.find(i => i.name === selected);
+  const open = (name: string) => {
+    setSelected(items.some(i => i.name === name) ? name : undefined);
+    showSelectedRow();
+  };
 
   return (
     <>
-      <Layout
-        height="fill"
+      <Workspace
+        label="Secrets"
+        detailsLabel={current ? `Details of ${current.name}` : 'Overview'}
+        isOpen={!!current}
+        onClose={() => setSelected(undefined)}
         header={
-          <LayoutHeader hasDivider padding={4}>
-            <VStack gap={4}>
-              <HStack gap={3} vAlign="center" wrap="wrap">
-                <StackItem size="fill">
-                  <Heading level={1}>Secrets</Heading>
-                </StackItem>
-                <Text type="supporting" color="secondary">
-                  {isFiltered ? `${rows.length} of ${items.length}` : items.length === 1 ? '1 secret' : `${items.length} secrets`}
-                </Text>
-                <Button label="Add secret" variant="primary" isDisabled={isLocked} onClick={() => setAdding(true)} />
-              </HStack>
-              <HStack gap={3} vAlign="center" wrap="wrap">
-                <StackItem size="fill">
-                  <TextInput
-                    ref={search}
-                    label="Search secrets"
-                    isLabelHidden
-                    type="search"
-                    placeholder="Search names, sections and notes"
-                    startIcon="search"
-                    value={query}
-                    onChange={setQuery}
-                    hasClear
-                    hasAutoFocus
-                    width="100%"
-                    autoComplete="off"
-                    hasSpellCheck={false}
-                  />
-                </StackItem>
-                <Selector
-                  label="Section"
+          <VStack gap={3}>
+            <VisuallyHidden>
+              <Heading level={1}>Secrets</Heading>
+            </VisuallyHidden>
+            <HStack gap={3} vAlign="center">
+              <StackItem size="fill">
+                <TextInput
+                  ref={search}
+                  label="Search secrets"
                   isLabelHidden
-                  placeholder="Any section"
-                  options={sections}
-                  value={section}
-                  onChange={setSection}
+                  type="search"
+                  placeholder="Search names, sections and notes"
+                  startIcon="search"
+                  value={query}
+                  onChange={setQuery}
+                  onKeyDown={e => {
+                    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      move(e.key === 'ArrowDown' ? 1 : -1);
+                    } else if (e.key === 'Escape' && !query) {
+                      setSelected(undefined);
+                    }
+                  }}
                   hasClear
-                  hasSearch
-                  width={180}
+                  hasAutoFocus
+                  width="100%"
+                  autoComplete="off"
+                  hasSpellCheck={false}
                 />
+              </StackItem>
+              <Button label={isSmall ? 'Add' : 'Add secret'} variant="primary" isDisabled={isLocked} onClick={() => setAdding(true)} />
+            </HStack>
+            <HStack gap={3} vAlign="center" wrap="wrap">
+              {isSmall ? (
                 <Selector
                   label="Show"
                   isLabelHidden
-                  options={Object.entries(shows).map(([value, label]) => ({value, label}))}
+                  size="sm"
+                  width="100%"
+                  options={choices.map(value => ({value, label: choice(value)}))}
                   value={show}
-                  onChange={v => setShow((v as Show | null) ?? 'all')}
-                  width={250}
+                  onChange={v => setShow((v ?? 'all') as Show)}
                 />
-              </HStack>
-            </VStack>
-          </LayoutHeader>
+              ) : (
+                <SegmentedControl label="Show" size="sm" value={show} onChange={v => setShow(v as Show)}>
+                  {choices.map(s => (
+                    <SegmentedControlItem key={s} value={s} label={choice(s)} />
+                  ))}
+                </SegmentedControl>
+              )}
+              {show === 'unused' && (
+                <Text type="supporting" color="secondary">
+                  Nobody asked for these {unusedSince}.
+                </Text>
+              )}
+            </HStack>
+          </VStack>
         }
-        content={
-          <LayoutContent padding={0} label="Secrets">
-            <Table<Row>
-              data={sortedData}
-              columns={columns}
-              idKey="name"
-              density="balanced"
-              dividers="rows"
-              textOverflow="truncate"
-              hasHover
-              plugins={{sortable, rowClick, contentLine: onContentLine<Row>()}}
-              emptyState={
-                isFiltered ? (
-                  <EmptyState
-                    title="Nothing matches"
-                    description="Try another word, or clear the filters."
-                    actions={
-                      <Button
-                        label="Clear filters"
-                        onClick={() => {
-                          setQuery('');
-                          setShow('all');
-                          setSection(null);
-                        }}
-                      />
-                    }
-                  />
-                ) : (
-                  <EmptyState title="No secrets yet" description="Copy a key, then choose Add secret." />
-                )
-              }
+        list={
+          <Table<Row>
+            data={sortedData}
+            columns={columns}
+            idKey="name"
+            density="compact"
+            dividers="none"
+            textOverflow="truncate"
+            hasHover
+            plugins={{
+              sortable,
+              rows: rowPlugin<Row>({
+                open: i => setSelected(i.name),
+                isSelected: i => i.name === selected,
+                startsGroup: i => isGrouped && firsts.has(i.name),
+              }),
+              contentLine: onContentLine<Row>(),
+            }}
+            emptyState={
+              items.length === 0 ? (
+                <EmptyState title="No secrets yet" description="Copy a key, then choose Add secret." />
+              ) : (
+                <EmptyState
+                  title="Nothing matches"
+                  description="Try another word, or clear the search."
+                  actions={
+                    <Button
+                      label="Show all"
+                      onClick={() => {
+                        setQuery('');
+                        setShow('all');
+                      }}
+                    />
+                  }
+                />
+              )
+            }
+          />
+        }
+        details={
+          current ? (
+            <SecretPanel
+              key={current.name}
+              item={current}
+              logStart={logStart}
+              isLocked={isLocked}
+              host={host}
+              onClose={() => setSelected(undefined)}
+              reload={reload}
+              fail={fail}
             />
-          </LayoutContent>
-        }
-        end={
-          panel && !isNarrow ? (
-            <LayoutPanel width={440} hasDivider isScrollable padding={4} label={`Details of ${current.name}`}>
-              {panel}
-            </LayoutPanel>
-          ) : undefined
+          ) : (
+            <Overview total={items.length} sections={sections.length} tasks={tasks} onOpen={open} fail={fail} />
+          )
         }
       />
-      {isNarrow && (
-        <Drawer isOpen={!!panel} onOpenChange={o => !o && setSelected(undefined)} label="Details" width={440}>
-          {panel}
-        </Drawer>
-      )}
       <PasteDialog
         isOpen={adding}
         onOpenChange={setAdding}
@@ -334,6 +373,7 @@ export function Secrets({
         onStored={async name => {
           await reload();
           setSelected(name);
+          showSelectedRow();
         }}
       />
     </>

@@ -1,49 +1,44 @@
 import {useCallback, useEffect, useState} from 'react';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
-import {Divider} from '@astryxdesign/core/Divider';
-import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {HStack} from '@astryxdesign/core/HStack';
-import {Layout, LayoutContent, LayoutHeader} from '@astryxdesign/core/Layout';
-import {List, ListItem} from '@astryxdesign/core/List';
 import {StackItem} from '@astryxdesign/core/Stack';
-import {Heading, Text} from '@astryxdesign/core/Text';
+import {Text} from '@astryxdesign/core/Text';
 import {Timestamp} from '@astryxdesign/core/Timestamp';
 import {VStack} from '@astryxdesign/core/VStack';
-import {api, type Conflict, type Version} from './api';
+import {api, type Conflict as ConflictInfo, type Version} from './api';
 import {useNotify} from './notify';
 
-export function Conflicts({
-  names,
+// Conflict shows the versions of a secret that was changed on two machines
+// between syncs, and settles which one to keep.
+export function Conflict({
+  name,
   isLocked,
   host,
   reload,
   fail,
 }: {
-  names: string[];
+  name: string;
   isLocked: boolean;
   host: string;
   reload: () => Promise<void>;
   fail: (err: unknown) => string;
 }) {
-  const [conflicts, setConflicts] = useState<Conflict[]>();
-  const [error, setError] = useState('');
+  const [conflict, setConflict] = useState<ConflictInfo>();
   const {done, failed} = useNotify(fail);
 
   const load = useCallback(async () => {
     try {
-      setConflicts(await api.conflicts());
-      setError('');
+      setConflict((await api.conflicts()).find(c => c.name === name));
     } catch (err) {
-      setError(fail(err));
+      failed(err);
     }
-  }, [fail]);
-  const which = names.join(' ');
+  }, [name, failed]);
   useEffect(() => {
     void load();
-  }, [load, which, isLocked]);
+  }, [load, isLocked]);
 
-  const settle = async (c: Conflict, keep: Version, split: boolean) => {
+  const settle = async (c: ConflictInfo, keep: Version, split: boolean) => {
     try {
       const r = await api.resolve(
         c.name,
@@ -55,66 +50,53 @@ export function Conflicts({
       await reload();
     } catch (err) {
       failed(err);
-      await load(); // on success, the effect above does
+      await load();
     }
   };
 
   return (
-    <Layout
-      height="fill"
-      contentWidth={960}
-      header={
-        <LayoutHeader hasDivider padding={4}>
-          <VStack gap={1}>
-            <Heading level={1}>Conflicts</Heading>
-            <Text color="secondary">Secrets changed on two machines between syncs. Until you settle one, the newest is used.</Text>
-          </VStack>
-        </LayoutHeader>
-      }
-      content={
-        <LayoutContent padding={4} label="Conflicts">
-          {error && <Banner status="error" title={error} />}
-          {conflicts?.length === 0 && (
-            <EmptyState title="No conflicts" description="Every secret has one current version." headingLevel={2} />
+    <Banner
+      status="warning"
+      title="Changed on two machines"
+      description="Until you choose, the newest version is used."
+      collapsible={false}>
+      {conflict && (
+        <VStack gap={4}>
+          {conflict.heads.map(h => (
+            <HStack key={h.id} gap={3} vAlign="center">
+              <StackItem size="fill">
+                <VStack gap={0}>
+                  <Text weight="medium" wordBreak="break-word">
+                    {h.host}
+                    {h.host === host ? ' (here)' : ''}
+                    {h.by ? `, ${h.by}` : ''}
+                  </Text>
+                  <Text type="supporting">{describe(h)}</Text>
+                  <Timestamp value={h.time} />
+                </VStack>
+              </StackItem>
+              <Button label="Keep" style={{flex: 'none'}} isDisabled={isLocked} clickAction={() => settle(conflict, h, false)} />
+            </HStack>
+          ))}
+          {conflict.heads.slice(1).some(h => h.op === 'set') && (
+            <HStack gap={3} vAlign="center">
+              <StackItem size="fill">
+                <Text type="supporting" wordBreak="break-word">
+                  The newest stays {name}, the others become {name}__2 and so on.
+                </Text>
+              </StackItem>
+              <Button
+                label="Keep both"
+                style={{flex: 'none'}}
+                variant="ghost"
+                isDisabled={isLocked}
+                clickAction={() => settle(conflict, conflict.heads[0]!, true)}
+              />
+            </HStack>
           )}
-          <VStack gap={6}>
-            {conflicts?.map((c, n) => (
-              <VStack key={c.name} gap={3}>
-                {n > 0 && <Divider />}
-                <HStack gap={3} vAlign="center" wrap="wrap">
-                  <StackItem size="fill">
-                    <Heading level={2}>{c.name}</Heading>
-                  </StackItem>
-                  {c.heads.slice(1).some(h => h.op === 'set') && (
-                    <Button
-                      label="Keep both"
-                      isDisabled={isLocked}
-                      tooltip={`The newest stays ${c.name}; the others become ${c.name}__2 and so on`}
-                      clickAction={() => settle(c, c.heads[0]!, true)}
-                    />
-                  )}
-                </HStack>
-                <List hasDividers edge="flush">
-                  {c.heads.map(h => (
-                    <ListItem
-                      key={h.id}
-                      label={`${h.host}${h.host === host ? ' (here)' : ''}${h.by ? `, ${h.by}` : ''}`}
-                      description={<Text type="supporting">{describe(h)}</Text>}
-                      endContent={
-                        <HStack gap={3} vAlign="center">
-                          <Timestamp value={h.time} />
-                          <Button label="Keep this" isDisabled={isLocked} clickAction={() => settle(c, h, false)} />
-                        </HStack>
-                      }
-                    />
-                  ))}
-                </List>
-              </VStack>
-            ))}
-          </VStack>
-        </LayoutContent>
-      }
-    />
+        </VStack>
+      )}
+    </Banner>
   );
 }
 

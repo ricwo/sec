@@ -41,3 +41,5 @@ To remove this block, run `astryx init --remove-agents`, which removes it from t
 - Light theme only. Plain words, no jargon the CLI does not use.
 - Listing, history and conflict calls are logged by the daemon: call them when something changed, not on a timer. Only `status` may be polled.
 - Build with `make ui` from the repository root and commit `internal/webui/dist`.
+- Layout: `Workspace` is the one frame for both views: list and details, centred, never wider than `maxWidth`. Columns have widths for what they hold, so a large monitor shows more rows, not wider ones. Check changes at 420, 900, 1512, 2560 and 3840 pixels, with about a hundred secrets.
+- Colour is for what needs attention. Working secrets and successful requests get a dot; everything else gets a token.

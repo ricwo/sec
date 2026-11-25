@@ -11,16 +11,15 @@ import {Spinner} from '@astryxdesign/core/Spinner';
 import {Text} from '@astryxdesign/core/Text';
 import {TopNav, TopNavHeading, TopNavItem} from '@astryxdesign/core/TopNav';
 import {api, ApiError, message, start, type Item, type Status} from './api';
-import {Conflicts} from './Conflicts';
 import {AuditLog} from './AuditLog';
-import {Secrets} from './Secrets';
+import {Secrets, type Show} from './Secrets';
 import {SyncDialog} from './SyncDialog';
+import {backdrop, contentLine} from './Workspace';
 
-type View = 'secrets' | 'log' | 'conflicts';
+type View = 'secrets' | 'log';
 
 function viewFromHash(): View {
-  const h = location.hash.slice(1);
-  return h === 'log' || h === 'conflicts' ? h : 'secrets';
+  return location.hash === '#log' ? 'log' : 'secrets';
 }
 
 const statusEvery = 4000;
@@ -35,6 +34,7 @@ export function App() {
   const [logStart, setLogStart] = useState<string>();
   const [listError, setListError] = useState('');
   const [view, setView] = useState<View>('secrets');
+  const [show, setShow] = useState<Show>('all');
   const [syncOpen, setSyncOpen] = useState(false);
 
   const fail = useCallback((err: unknown) => {
@@ -140,20 +140,28 @@ export function App() {
   return (
     <AppShell
       height="fill"
+      variant="wash"
+      style={backdrop}
       topNav={
         <TopNav
           label="Main navigation"
-          heading={<TopNavHeading heading="sec" subheading={status.host} />}
+          style={{...backdrop, ...contentLine}}
+          heading={
+            <TopNavHeading
+              heading="sec"
+              subheading={status.host}
+              style={{marginInlineStart: 'calc(-1 * var(--spacing-2))'}}
+            />
+          }
           startContent={
             <>
-              <TopNavItem label="Secrets" href="#secrets" isSelected={view === 'secrets'} />
-              <TopNavItem label="Audit log" href="#log" isSelected={view === 'log'} />
-              <TopNavItem label="Conflicts" href="#conflicts" isSelected={view === 'conflicts'}>
+              <TopNavItem label="Secrets" href="#secrets" isSelected={view === 'secrets'}>
                 <HStack gap={2} vAlign="center">
-                  Conflicts
+                  Secrets
                   {conflicts > 0 && <Badge variant="warning" label={conflicts} />}
                 </HStack>
               </TopNavItem>
+              <TopNavItem label="Audit log" href="#log" isSelected={view === 'log'} />
             </>
           }
           endContent={<Button label="Sync" onClick={() => setSyncOpen(true)} />}
@@ -161,13 +169,29 @@ export function App() {
       }
       banner={<Notice status={status} onStart={reload} error={listError} />}>
       {view === 'secrets' && (
-        <Secrets items={items} logStart={logStart} isLocked={isLocked} reload={reload} fail={fail} />
+        <Secrets
+          items={items}
+          logStart={logStart}
+          isLocked={isLocked}
+          host={status.host}
+          show={show}
+          setShow={setShow}
+          reload={reload}
+          fail={fail}
+        />
       )}
       {view === 'log' && <AuditLog fail={fail} />}
-      {view === 'conflicts' && (
-        <Conflicts names={status.conflicts} isLocked={isLocked} host={status.host} reload={reload} fail={fail} />
-      )}
-      <SyncDialog isOpen={syncOpen} onOpenChange={setSyncOpen} status={status} reload={reload} fail={fail} />
+      <SyncDialog
+        isOpen={syncOpen}
+        onOpenChange={setSyncOpen}
+        onSettle={() => {
+          setShow('conflict');
+          location.hash = '#secrets';
+        }}
+        status={status}
+        reload={reload}
+        fail={fail}
+      />
     </AppShell>
   );
 }

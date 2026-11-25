@@ -1,14 +1,12 @@
 import {useCallback, useEffect, useState} from 'react';
 import {AlertDialog} from '@astryxdesign/core/AlertDialog';
-import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
-import {Divider} from '@astryxdesign/core/Divider';
 import {FormLayout} from '@astryxdesign/core/FormLayout';
 import {HStack} from '@astryxdesign/core/HStack';
 import {Icon} from '@astryxdesign/core/Icon';
 import {IconButton} from '@astryxdesign/core/IconButton';
 import {List, ListItem} from '@astryxdesign/core/List';
-import {MetadataList, MetadataListItem} from '@astryxdesign/core/MetadataList';
+import {MoreMenu} from '@astryxdesign/core/MoreMenu';
 import {StackItem} from '@astryxdesign/core/Stack';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextArea} from '@astryxdesign/core/TextArea';
@@ -20,7 +18,9 @@ import {api, type Item, type LogEvent, type Version} from './api';
 import {useNotify} from './notify';
 import {useCopy} from './copy';
 import {opLabel, Outcome, whoLabel} from './AuditLog';
+import {Conflict} from './Conflicts';
 import {PasteDialog} from './PasteDialog';
+import {StatusToken} from './StatusToken';
 
 type Draft = {status?: string; section?: string; note?: string};
 
@@ -28,6 +28,7 @@ export function SecretPanel({
   item,
   logStart,
   isLocked,
+  host,
   onClose,
   reload,
   fail,
@@ -35,6 +36,7 @@ export function SecretPanel({
   item: Item;
   logStart?: string;
   isLocked: boolean;
+  host: string;
   onClose: () => void;
   reload: () => Promise<void>;
   fail: (err: unknown) => string;
@@ -73,8 +75,11 @@ export function SecretPanel({
       failed(err);
     }
   }, [item.name, failed]);
+  // After a pause, as the arrow keys may be on their way to another secret, and
+  // sec logs each look at a history.
   useEffect(() => {
-    void load();
+    const t = setTimeout(load, 250);
+    return () => clearTimeout(t);
   }, [load, item.updated, isLocked]);
 
   const change = async (c: Draft, message: string) => {
@@ -90,73 +95,95 @@ export function SecretPanel({
   };
 
   return (
-    <VStack gap={5}>
-      <VStack gap={3}>
-        <HStack gap={2} vAlign="start">
-          <StackItem size="fill">
-            <Heading level={2} wordBreak="break-word">
-              {item.name}
-            </Heading>
-          </StackItem>
-          <IconButton label="Close details" variant="ghost" size="sm" icon={<Icon icon="close" />} onClick={onClose} />
-        </HStack>
-        <HStack gap={2} wrap="wrap">
+    <VStack gap={6}>
+      <VStack gap={4}>
+        <VStack gap={1}>
+          <HStack gap={2} vAlign="start">
+            <StackItem size="fill">
+              <Heading level={2} wordBreak="break-word">
+                {item.name}
+              </Heading>
+            </StackItem>
+            <IconButton label="Close details" variant="ghost" size="sm" icon={<Icon icon="close" />} onClick={onClose} />
+          </HStack>
+          <HStack gap={2} vAlign="center" wrap="wrap">
+            <StatusToken item={item} />
+            <Text type="supporting" color="secondary">
+              {item.section}
+            </Text>
+            {item.updated && (
+              <HStack gap={1} vAlign="center">
+                <Text type="supporting" color="secondary">
+                  changed
+                </Text>
+                <Timestamp value={item.updated} />
+              </HStack>
+            )}
+          </HStack>
+        </VStack>
+        <HStack gap={2} vAlign="center" wrap="wrap">
           <Button
-            label="Copy"
+            label="Copy value"
             variant="primary"
+            style={{flex: 'none'}}
             icon={<Icon icon="copy" />}
             isDisabled={isLocked || retired}
             clickAction={() => copy(item.name)}
           />
-          <Button label="Replace" isDisabled={readOnly} onClick={() => setReplacing(true)} />
-          <Button
-            label={retired ? 'Reactivate' : 'Retire'}
+          <Button label="Replace" style={{flex: 'none'}} isDisabled={readOnly} onClick={() => setReplacing(true)} />
+          <StackItem size="fill">{null}</StackItem>
+          <MoreMenu
+            label="More actions"
+            alignment="end"
             isDisabled={readOnly}
-            tooltip={retired ? undefined : 'Mark as INACTIVE: sec keeps it but hands it to nobody'}
-            clickAction={() =>
-              change(
-                {status: retired ? 'ACTIVE' : 'INACTIVE'},
-                retired ? `${item.name} is in use again.` : `${item.name} is retired. sec will not hand it out.`,
-              )
-            }
+            items={[
+              {
+                label: retired ? 'Put back in use' : 'Retire',
+                onClick: () =>
+                  void change(
+                    {status: retired ? 'ACTIVE' : 'INACTIVE'},
+                    retired ? `${item.name} is in use again.` : `${item.name} is retired. sec will not hand it out.`,
+                  ),
+              },
+              {
+                label: 'Mark as working',
+                isDisabled: item.status === 'ACTIVE',
+                onClick: () => void change({status: 'ACTIVE'}, `${item.name} is marked as ACTIVE.`),
+              },
+              {type: 'divider'},
+              {label: 'Delete', variant: 'destructive', onClick: () => setDeleting(true)},
+            ]}
           />
         </HStack>
       </VStack>
 
-      {item.conflict && (
-        <Banner
-          status="warning"
-          title="Changed on two machines"
-          description="Settle the conflict before changing it here."
-          endContent={<Button label="Settle" size="sm" href="#conflicts" />}
-        />
+      {item.conflict && <Conflict name={item.name} isLocked={isLocked} host={host} reload={reload} fail={fail} />}
+
+      {!item.conflict && (
+        <FormLayout>
+          <TextInput
+            label="Status"
+            value={form.status}
+            onChange={status => setDraft({...draft, status})}
+            isDisabled={readOnly}
+            description="INACTIVE, REVOKED and EXPIRED stop sec from handing it out."
+            autoComplete="off"
+            hasSpellCheck={false}
+          />
+          <TextInput label="Section" value={form.section} onChange={section => setDraft({...draft, section})} isDisabled={readOnly} autoComplete="off" />
+          <TextArea label="Note" value={form.note} onChange={note => setDraft({...draft, note})} isDisabled={readOnly} rows={3} />
+          {isChanged && !readOnly && (
+            <HStack gap={2} hAlign="end">
+              <Button label="Discard" variant="ghost" onClick={() => setDraft({})} />
+              <Button
+                label="Save"
+                variant="primary"
+                clickAction={() => change(changes, `Saved ${item.name}.`)}
+              />
+            </HStack>
+          )}
+        </FormLayout>
       )}
-
-      <FormLayout>
-        <TextInput
-          label="Status"
-          value={form.status}
-          onChange={status => setDraft({...draft, status})}
-          isDisabled={readOnly}
-          description="INACTIVE, REVOKED and EXPIRED stop sec from handing it out."
-          autoComplete="off"
-          hasSpellCheck={false}
-        />
-        <TextInput label="Section" value={form.section} onChange={section => setDraft({...draft, section})} isDisabled={readOnly} autoComplete="off" />
-        <TextArea label="Note" value={form.note} onChange={note => setDraft({...draft, note})} isDisabled={readOnly} rows={3} />
-        {isChanged && !readOnly && (
-          <HStack gap={2} hAlign="end">
-            <Button label="Discard" variant="ghost" onClick={() => setDraft({})} />
-            <Button
-              label="Save"
-              variant="primary"
-              clickAction={() => change(changes, `Saved ${item.name}.`)}
-            />
-          </HStack>
-        )}
-      </FormLayout>
-
-      <Divider />
 
       <VStack gap={2}>
         <Heading level={3}>Uses and changes</Heading>
@@ -165,7 +192,7 @@ export function SecretPanel({
             None{logStart ? ` since ${new Date(logStart).toLocaleDateString()}` : ''}.
           </Text>
         )}
-        <List hasDividers edge="flush">
+        <List edge="flush" density="compact">
           {events?.map(e => (
             <ListItem
               key={e.seq}
@@ -184,7 +211,7 @@ export function SecretPanel({
 
       <VStack gap={2}>
         <Heading level={3}>History</Heading>
-        <List hasDividers edge="flush">
+        <List edge="flush" density="compact">
           {history?.map(v => (
             <ListItem
               key={v.id}
@@ -203,17 +230,12 @@ export function SecretPanel({
         </List>
       </VStack>
 
-      <MetadataList>
-        <MetadataListItem label="Use it">
-          <Text type="code" wordBreak="break-all">
-            sec run {item.name} -- CMD
-          </Text>
-        </MetadataListItem>
-      </MetadataList>
-
-      <HStack hAlign="start">
-        <Button label="Delete" variant="destructive" isDisabled={readOnly} onClick={() => setDeleting(true)} />
-      </HStack>
+      <VStack gap={2}>
+        <Heading level={3}>In a terminal</Heading>
+        <Text type="code" size="sm" wordBreak="break-all">
+          sec run {item.name} -- CMD
+        </Text>
+      </VStack>
 
       <PasteDialog
         isOpen={replacing}

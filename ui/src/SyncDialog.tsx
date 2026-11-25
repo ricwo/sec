@@ -16,12 +16,14 @@ import {api, type Status, type SyncResult} from './api';
 export function SyncDialog({
   isOpen,
   onOpenChange,
+  onSettle,
   status,
   reload,
   fail,
 }: {
   isOpen: boolean;
   onOpenChange: (isOpen: boolean) => void;
+  onSettle: () => void;
   status: Status;
   reload: () => Promise<void>;
   fail: (err: unknown) => string;
@@ -59,7 +61,14 @@ export function SyncDialog({
                     result.ok ? 'In sync' : result.conflicts ? 'Synced, with conflicts to settle' : 'Not everything synced'
                   }
                   endContent={
-                    result.conflicts ? <Button label="Settle" size="sm" href="#conflicts" onClick={close} /> : undefined
+                    result.conflicts ? <Button
+                        label="Settle"
+                        size="sm"
+                        onClick={() => {
+                          close();
+                          onSettle();
+                        }}
+                      /> : undefined
                   }
                 />
               )}
