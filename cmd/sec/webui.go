@@ -82,6 +82,8 @@ func cmdUI(d paths.Dirs, args []string) error {
 		<-ctx.Done()
 		srv.Close()
 	}()
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(ln) }()
 	// The token is in the fragment, which browsers do not send to servers, and
 	// works once.
 	link := "http://" + s.host + "/#" + s.token
@@ -92,14 +94,16 @@ func cmdUI(d paths.Dirs, args []string) error {
 		say("Opened sec in your browser %s", dim("(http://"+s.host+")"))
 	}
 	say(dim("Ctrl-C stops it, and so does half an hour without use."))
-	if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
+	if err := <-served; !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	s.children.Wait()
 	return nil
 }
 
-// openBrowser opens link in the default browser, if there is a desktop.
+// openBrowser opens link in the default browser, if there is a desktop. Some
+// openers run the browser itself and last as long as it does, so one that has
+// not failed after a moment counts as having worked.
 func openBrowser(link string) bool {
 	var cmd *exec.Cmd
 	switch {
@@ -107,10 +111,22 @@ func openBrowser(link string) bool {
 		cmd = exec.Command("/usr/bin/open", link)
 	case os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != "":
 		cmd = exec.Command("xdg-open", link)
+		// Not in this terminal's session, so Ctrl-C does not reach the browser.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	default:
 		return false
 	}
-	return cmd.Run() == nil
+	if cmd.Start() != nil {
+		return false
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		return err == nil
+	case <-time.After(2 * time.Second):
+		return true
+	}
 }
 
 // uiServer serves the page and its API.
@@ -173,7 +189,7 @@ func (s *uiServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Content-Security-Policy", contentSecurityPolicy)
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("X-Frame-Options", "DENY")
-	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("Referrer-Policy", "same-origin") // stricter ones can make browsers send Origin: null
 	h.Set("Cross-Origin-Opener-Policy", "same-origin")
 	h.Set("Cross-Origin-Resource-Policy", "same-origin")
 	h.Set("Cache-Control", "no-store")

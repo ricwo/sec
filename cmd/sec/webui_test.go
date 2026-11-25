@@ -34,7 +34,7 @@ type page struct {
 // openUI starts `sec ui` and opens its link.
 func openUI(m *machine, args ...string) *page {
 	m.t.Helper()
-	p := startUI(m, args...)
+	p := startUI(m, append(args, "--no-open")...)
 	status, body := p.call("session", map[string]string{"token": p.token})
 	var out struct{ Session string }
 	if err := json.Unmarshal(body, &out); err != nil || status != http.StatusOK || out.Session == "" {
@@ -47,7 +47,7 @@ func openUI(m *machine, args ...string) *page {
 func startUI(m *machine, args ...string) *page {
 	m.t.Helper()
 	p := &page{t: m.t, log: &bytes.Buffer{}}
-	p.cmd = exec.Command(binary, append([]string{"ui", "--no-open"}, args...)...)
+	p.cmd = exec.Command(binary, append([]string{"ui"}, args...)...)
 	p.cmd.Env = m.env
 	p.cmd.Stderr = p.log
 	// A process group of its own, so tests can send it what Ctrl-C would.
@@ -176,7 +176,7 @@ func TestUIServesOnlyItsOwnPage(t *testing.T) {
 	}
 
 	// Before the link is opened, no session key works, not even an empty one.
-	p = startUI(a)
+	p = startUI(a, "--no-open")
 	if status, _ := p.call("list", params{}); status != http.StatusUnauthorized {
 		t.Fatalf("without a session: %d", status)
 	}
@@ -375,6 +375,58 @@ func TestUIConflictsAndSync(t *testing.T) {
 	}
 	if errs := a.code(3, "", "get", "KEY"); !strings.Contains(errs, "locked") {
 		t.Fatalf("get: %s", errs)
+	}
+}
+
+// Some openers run the browser itself, and return when it is closed.
+func TestUIServesWhileTheBrowserRuns(t *testing.T) {
+	a := newMachine(t)
+	fakeClipboard(a) // also a desktop, as far as sec can tell
+	a.ok(pass, "init", "--stdin")
+	opened := filepath.Join(a.root, "opened")
+	opener := filepath.Join(a.root, "bin", "xdg-open")
+	os.WriteFile(opener, []byte("#!/bin/sh\nprintf %s \"$1\" > '"+opened+"'\nexec sleep 60\n"), 0o700)
+	cmd := exec.Command(binary, "ui")
+	cmd.Env = a.env
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { cmd.Process.Signal(syscall.SIGTERM); cmd.Wait() }()
+	var link []byte
+	for deadline := time.Now().Add(10 * time.Second); len(link) == 0 && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		link, _ = os.ReadFile(opened)
+	}
+	host, token, ok := strings.Cut(strings.TrimPrefix(string(link), "http://"), "/#")
+	if !ok {
+		t.Fatalf("opened %q", link)
+	}
+	http.DefaultClient.Timeout = 5 * time.Second
+	defer func() { http.DefaultClient.Timeout = 0 }()
+	p := &page{t: t, host: host}
+	if status, b := p.call("session", params{"token": token}); status != http.StatusOK {
+		t.Fatalf("session: %d %s", status, b)
+	}
+
+	// An opener that fails leaves the link for the user.
+	os.WriteFile(opener, []byte("#!/bin/sh\nexit 3\n"), 0o700)
+	if p := startUI(a); p.token == "" {
+		t.Fatal("no link")
+	}
+}
+
+// Values are set only where the request names them, so that saving one field
+// of an old list cannot undo a change made elsewhere.
+func TestUIEditLeavesOtherFieldsAlone(t *testing.T) {
+	a := newMachine(t)
+	a.ok(pass, "init", "--stdin")
+	a.ok("sk-made-up-value", "add", "KEY", "--note", "old", "--status", "ACTIVE")
+	p := openUI(a)
+	p.ok("list", params{})
+	a.ok("", "edit", "KEY", "--status", "REVOKED")
+	p.ok("edit", params{"name": "KEY", "note": "new"})
+	a.code(2, "", "get", "KEY")
+	if ls := a.ok("", "ls", "KEY"); !strings.Contains(ls, "REVOKED") || !strings.Contains(ls, "new") {
+		t.Fatalf("ls: %s", ls)
 	}
 }
 

@@ -37,7 +37,8 @@ func describeClip(value string) clipInfo {
 // stop (which Ctrl-C in `sec ui` does).
 func uiCopy(d paths.Dirs, name string, clearAfter time.Duration) error {
 	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	// SIGPIPE: sec ui is gone before it read the report.
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGPIPE)
 	resp, err := client.Do(d, &proto.Request{Op: proto.OpGet, Specs: []string{name}, Reason: "copied in sec ui"})
 	if err != nil {
 		return err
@@ -112,19 +113,21 @@ func (s *uiServer) clip(args ...string) (*clipInfo, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.children.Add(1)
 	if err := cmd.Start(); err != nil {
+		s.children.Done()
 		return nil, err
 	}
 	var info clipInfo
 	badReport := json.NewDecoder(out).Decode(&info)
 	if badReport == nil {
-		s.children.Add(1)
 		go func() {
 			defer s.children.Done()
 			cmd.Wait()
 		}()
 		return &info, nil
 	}
+	defer s.children.Done()
 	err = cmd.Wait()
 	var ee *exec.ExitError
 	if errors.As(err, &ee) {
