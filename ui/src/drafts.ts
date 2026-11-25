@@ -5,8 +5,9 @@ import type {Item} from './api';
 // loses nothing.
 //
 // Each field remembers what was stored when typing began. A field that was
-// changed elsewhere since (a revocation, say, by an agent or a sync) is never
-// sent, so that saving a note does not undo it.
+// changed elsewhere since (a revocation, say, by an agent or a sync) is not sent.
+// The daemon has the last word, as the list here may be old: it refuses an edit
+// that is not based on the current version, and the page reads the list again.
 export type Field = 'status' | 'section' | 'note';
 export type Draft = Partial<Record<Field, {text: string; base: string}>>;
 export type Drafts = Record<string, Draft>;

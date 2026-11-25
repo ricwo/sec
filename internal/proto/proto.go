@@ -35,6 +35,10 @@ type Request struct {
 	// if they changed since.
 	Heads []string `json:"heads,omitempty"`
 
+	// IfVersion makes an edit conditional: it is refused (Response.Changed) if
+	// this is no longer the secret's current version.
+	IfVersion string `json:"if_version,omitempty"`
+
 	Reason  string        `json:"reason,omitempty"`
 	Entries []ImportEntry `json:"entries,omitempty"`
 	// Cwd is the client's working directory as it reports it. The daemon prefers
@@ -86,6 +90,8 @@ type Response struct {
 	Matches   []Match       `json:"matches,omitempty"`
 	Version   string        `json:"version,omitempty"`
 	Message   string        `json:"message,omitempty"`
+	// Changed is set when a request was refused because of IfVersion.
+	Changed bool `json:"changed,omitempty"`
 }
 
 // KV is one value handed out, under the name the caller asked for.
@@ -105,6 +111,7 @@ type Item struct {
 	Updated  string `json:"updated,omitempty"`
 	Host     string `json:"host,omitempty"`
 	By       string `json:"by,omitempty"`
+	Version  string `json:"version,omitempty"` // id of the current version
 }
 
 // VersionInfo describes one version without its value. ValueFP is a short keyed

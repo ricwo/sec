@@ -198,7 +198,7 @@ func (s *Server) list(req *proto.Request, c *caller) *proto.Response {
 		if e.Deleted() {
 			continue
 		}
-		it := proto.Item{Name: name, Conflict: e.Conflict, Updated: e.Current.Time.UTC().Format(time.RFC3339), Host: e.Current.Host, By: e.Current.By}
+		it := proto.Item{Name: name, Conflict: e.Conflict, Updated: e.Current.Time.UTC().Format(time.RFC3339), Host: e.Current.Host, By: e.Current.By, Version: e.Current.ID}
 		if b := e.Current.Body; b != nil {
 			it.Status, it.Section, it.Note = b.Status, b.Section, b.Note
 		} else if s.keys == nil {
@@ -380,6 +380,11 @@ func (s *Server) put(req *proto.Request, c *caller) *proto.Response {
 		}
 		if cur.Current.Body == nil {
 			return fail(proto.CodeError, "%s cannot be read; see `sec status`", name)
+		}
+		if req.IfVersion != "" && req.IfVersion != cur.Current.ID {
+			resp := fail(proto.CodeError, "%s was changed since you looked at it, so nothing was saved", name)
+			resp.Changed = true
+			return resp
 		}
 		body = *cur.Current.Body
 	case proto.OpRemove:

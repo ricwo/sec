@@ -13,7 +13,7 @@ import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextArea} from '@astryxdesign/core/TextArea';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import {VStack} from '@astryxdesign/core/VStack';
-import {api, type Item, type LogEvent, type Version} from './api';
+import {api, ApiError, type Item, type LogEvent, type Version} from './api';
 import {Ago} from './Ago';
 import {useNotify} from './notify';
 import {useCopy} from './copy';
@@ -77,13 +77,16 @@ export function SecretPanel({
 
   const change = async (c: Partial<Record<Field, string>>, message: string) => {
     try {
-      const r = await api.edit(item.name, c);
+      const r = await api.edit(item, c);
       done(r.message === 'nothing changed' ? 'Nothing changed.' : message);
       // What was sent is saved; anything else typed stays.
       setDraft(d => drop(d, fields.filter(f => f in c)));
       await reload();
     } catch (err) {
       failed(err);
+      if (err instanceof ApiError && err.changed) {
+        await reload(); // shows what changed; what was typed is kept
+      }
     }
   };
 

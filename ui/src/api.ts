@@ -9,6 +9,7 @@ export type Item = {
   note?: string;
   conflict?: boolean;
   updated?: string;
+  version?: string; // what an edit is based on
   retired?: boolean; // sec hands its value to nobody
   last_used?: string;
 };
@@ -64,6 +65,8 @@ export class ApiError extends Error {
     message: string,
     // ended: this page can do nothing more; sec ui must be started again.
     readonly ended: boolean,
+    // changed: refused, as it was changed elsewhere since the page read it.
+    readonly changed = false,
   ) {
     super(message);
   }
@@ -87,7 +90,7 @@ async function post<T>(name: string, body: object = {}): Promise<T> {
   }
   const data = await res.json();
   if (!res.ok) {
-    throw new ApiError(data.error, res.status === 401);
+    throw new ApiError(data.error, res.status === 401, res.status === 409);
   }
   return data as T;
 }
@@ -113,8 +116,8 @@ export const api = {
   status: () => post<Status>('status'),
   list: () => post<{items: Item[]; log_start?: string}>('list'),
   history: (name: string) => post<Version[]>('history', {name}),
-  edit: (name: string, change: {status?: string; note?: string; section?: string}) =>
-    post<{message?: string}>('edit', {name, ...change}),
+  edit: (item: Item, change: {status?: string; note?: string; section?: string}) =>
+    post<{message?: string}>('edit', {name: item.name, version: item.version, ...change}),
   remove: (name: string) => post('remove', {name}),
   clipboard: () => post<Clip>('clipboard'),
   copy: (name: string) => post<Clip>('copy', {name}),

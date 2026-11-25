@@ -21,6 +21,7 @@ import (
 // uiRequest holds the parameters of every API call; each uses some.
 type uiRequest struct {
 	Name    string   `json:"name"`
+	Version string   `json:"version"` // the version an edit is based on
 	Status  *string  `json:"status"`
 	Note    *string  `json:"note"`
 	Section *string  `json:"section"`
@@ -145,9 +146,23 @@ func (s *uiServer) apiHistory(r *uiRequest) (any, error) {
 	return resp.History, nil
 }
 
+// errChanged is an edit of something that has changed since the page read it.
+type errChanged struct{ msg string }
+
+func (e *errChanged) Error() string { return e.msg }
+
+// apiEdit changes a secret's fields. The page's list may be older than a change
+// made elsewhere (an agent marking a key as revoked, say), so the daemon makes
+// the edit only if the page saw the current version.
 func (s *uiServer) apiEdit(r *uiRequest) (any, error) {
-	resp, err := s.ask(proto.Request{Op: proto.OpEdit, Name: r.Name, Status: r.Status, Note: r.Note, Section: r.Section})
+	if r.Version == "" {
+		return nil, errors.New("the running sec daemon is older than this page. Run `sec daemon --stop`, unlock again, and reload")
+	}
+	resp, err := s.ask(proto.Request{Op: proto.OpEdit, Name: r.Name, IfVersion: r.Version, Status: r.Status, Note: r.Note, Section: r.Section})
 	if err != nil {
+		if resp != nil && resp.Changed {
+			return nil, &errChanged{err.Error()}
+		}
 		return nil, err
 	}
 	say("edited %s", sanitize(r.Name))

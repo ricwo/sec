@@ -119,6 +119,24 @@ func (p *page) ok(name string, body any) string {
 
 type params map[string]any
 
+// version is the current version of a secret, as the page's list has it.
+func (p *page) version(name string) string {
+	p.t.Helper()
+	var list struct {
+		Items []struct{ Name, Version string }
+	}
+	if err := json.Unmarshal([]byte(p.ok("list", params{})), &list); err != nil {
+		p.t.Fatal(err)
+	}
+	for _, it := range list.Items {
+		if it.Name == name && it.Version != "" {
+			return it.Version
+		}
+	}
+	p.t.Fatalf("no version of %s", name)
+	return ""
+}
+
 // fakeClipboard gives m a clipboard kept in a file, which it returns.
 func fakeClipboard(m *machine) string {
 	m.t.Helper()
@@ -252,7 +270,7 @@ func TestUINeverSendsValues(t *testing.T) {
 	if got := a.ok("", "get", "KEY"); got != second {
 		t.Fatalf("replaced with %q", got)
 	}
-	call("edit", params{"name": "KEY", "note": "changed"})
+	call("edit", params{"name": "KEY", "version": p.version("KEY"), "note": "changed"})
 	call("history", params{"name": "KEY"})
 	call("status", params{})
 	call("conflicts", params{})
@@ -437,20 +455,44 @@ func TestUIServesWhileTheBrowserRuns(t *testing.T) {
 	}
 }
 
-// Values are set only where the request names them, so that saving one field
-// of an old list cannot undo a change made elsewhere.
-func TestUIEditLeavesOtherFieldsAlone(t *testing.T) {
+// The page's list may be older than a change made elsewhere. An edit based on
+// it is refused, so that it cannot undo a revocation or overwrite a note.
+func TestUIEditIsRefusedAfterAChangeElsewhere(t *testing.T) {
 	a := newMachine(t)
 	a.ok(pass, "init", "--stdin")
-	a.ok("sk-made-up-value", "add", "KEY", "--note", "old", "--status", "ACTIVE")
+	a.ok("sk-made-up-value", "add", "KEY", "--note", "old", "--status", "ADDED")
 	p := openUI(a)
-	p.ok("list", params{})
-	a.ok("", "edit", "KEY", "--status", "REVOKED")
-	p.ok("edit", params{"name": "KEY", "note": "new"})
+	old := p.version("KEY")
+	a.ok("", "edit", "KEY", "--status", "REVOKED", "--note", "leaked")
+	for _, change := range []params{{"status": "ACTIVE"}, {"note": "mine"}, {"section": "mine"}} {
+		change["name"], change["version"] = "KEY", old
+		if status, b := p.call("edit", change); status != http.StatusConflict {
+			t.Fatalf("%v: %d %s", change, status, b)
+		}
+	}
+	if status, b := p.call("edit", params{"name": "KEY", "status": "ACTIVE"}); status == http.StatusOK {
+		t.Fatalf("edited without a version: %s", b)
+	}
 	a.code(2, "", "get", "KEY")
-	if ls := a.ok("", "ls", "KEY"); !strings.Contains(ls, "REVOKED") || !strings.Contains(ls, "new") {
+	if ls := a.ok("", "ls", "KEY"); !strings.Contains(ls, "REVOKED") || !strings.Contains(ls, "leaked") {
 		t.Fatalf("ls: %s", ls)
 	}
+	// Having seen the change, it goes through, and leaves the other fields alone.
+	p.ok("edit", params{"name": "KEY", "version": p.version("KEY"), "note": "mine"})
+	if ls := a.ok("", "ls", "KEY"); !strings.Contains(ls, "REVOKED") || !strings.Contains(ls, "mine") {
+		t.Fatalf("ls: %s", ls)
+	}
+	// A change that arrives with a sync counts as well.
+	b := newMachine(t)
+	b.ok(pass, "init", "--from", a.store(), "--stdin")
+	old = p.version("KEY")
+	b.ok("", "edit", "KEY", "--note", "from b")
+	a.ok("", "sync", b.store())
+	if status, out := p.call("edit", params{"name": "KEY", "version": old, "status": "ACTIVE"}); status != http.StatusConflict {
+		t.Fatalf("after a sync: %d %s", status, out)
+	}
+	// The command line keeps editing whatever is there.
+	a.ok("", "edit", "KEY", "--note", "from the terminal")
 }
 
 func TestUIStopsWhenUnused(t *testing.T) {

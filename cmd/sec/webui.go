@@ -277,7 +277,12 @@ func (s *uiServer) api(w http.ResponseWriter, r *http.Request, name string) {
 	out, err := handle(s, &req)
 	if err != nil {
 		msg, code := failure(err)
-		reply(w, http.StatusUnprocessableEntity, uiError{msg, code})
+		status := http.StatusUnprocessableEntity
+		var changed *errChanged
+		if errors.As(err, &changed) {
+			status = http.StatusConflict
+		}
+		reply(w, status, uiError{msg, code})
 		return
 	}
 	reply(w, http.StatusOK, out)
