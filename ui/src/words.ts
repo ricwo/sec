@@ -22,7 +22,7 @@ const ops: Record<string, string> = {
 };
 
 export function opLabel(e: LogEvent): string {
-  if (e.reason === 'copied in sec ui') {
+  if (e.from_ui && e.op === 'get') {
     return 'copied';
   }
   return ops[e.op] ?? e.op;
@@ -32,7 +32,7 @@ export function whoLabel(e: LogEvent): string {
   if (e.agent) {
     return e.agent + (e.session ? ' ' + e.session.slice(0, 8) : '') + (e.verified ? '' : '?');
   }
-  return e.reason?.endsWith('sec ui') ? 'sec ui' : 'You or a script';
+  return e.from_ui ? 'sec ui' : 'You or a script';
 }
 
 export function capitalize(text: string): string {

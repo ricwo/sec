@@ -240,7 +240,7 @@ export function AuditLog({fail}: {fail: (err: unknown) => string}) {
 
 function Details({event: e}: {event: LogEvent}) {
   const rows: [string, string | undefined][] = [
-    ['Reason', e.reason?.endsWith('sec ui') ? undefined : e.reason],
+    ['Reason', e.reason],
     ['Detail', e.detail],
     ['Command', e.command],
     ['Where', [e.where, e.branch && `(${e.branch})`].filter(Boolean).join(' ')],

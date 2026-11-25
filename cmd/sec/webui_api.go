@@ -1,10 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -237,6 +239,19 @@ type uiEvent struct {
 	Branch   string `json:"branch,omitempty"`
 	Command  string `json:"command,omitempty"`
 	Process  string `json:"process,omitempty"`
+	FromUI   bool   `json:"from_ui,omitempty"` // a `sec ui` process asked
+}
+
+// fromUI reports whether a request came from sec ui, going by the process the
+// daemon observed. The reason would not do: a caller can give any.
+func fromUI(e audit.Event) bool {
+	exe, err := os.Executable()
+	if err != nil {
+		return false
+	}
+	var argv []string
+	json.Unmarshal([]byte(e.Argv), &argv)
+	return filepath.Base(strings.TrimSuffix(e.Exe, " (deleted)")) == filepath.Base(exe) && len(argv) > 1 && argv[1] == "ui"
 }
 
 type uiLog struct {
@@ -273,7 +288,7 @@ func (s *uiServer) apiLog(r *uiRequest) (any, error) {
 			out.Events = append(out.Events, uiEvent{
 				Seq: e.Seq, Time: e.Time, Op: e.Op, Key: e.Key, Outcome: e.Outcome, Detail: e.Detail, Reason: e.Reason,
 				Agent: e.Agent, Verified: e.Verified, Session: e.Session, Where: eventPath(e), Branch: e.Branch,
-				Command: e.Parent, Process: fmt.Sprintf("pid %d %s", e.PeerPID, e.Exe),
+				Command: e.Parent, Process: fmt.Sprintf("pid %d %s", e.PeerPID, e.Exe), FromUI: fromUI(e),
 			})
 		}
 		if r.Exact {

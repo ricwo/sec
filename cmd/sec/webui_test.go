@@ -259,6 +259,29 @@ func TestUINeverSendsValues(t *testing.T) {
 	if out := call("log", params{"limit": 100, "lookups": true}); !strings.Contains(out, "copied in sec ui") || !strings.Contains(out, "pasted in sec ui") {
 		t.Fatalf("log: %s", out)
 	}
+	// Whether the page asked goes by the process, whatever reason a caller gives.
+	a.ok("", "get", "PASTED", "--reason", "copied in sec ui")
+	var log struct {
+		Events []struct {
+			Key, Op, Reason string
+			FromUI          bool `json:"from_ui"`
+		}
+	}
+	if err := json.Unmarshal([]byte(call("log", params{"limit": 100})), &log); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, e := range log.Events {
+		if e.Op == "get" && e.Reason == "copied in sec ui" {
+			seen[e.Key] = e.FromUI
+		}
+	}
+	if fromPage, ok := seen["KEY"]; !ok || !fromPage {
+		t.Fatalf("a copy made in the page is not marked as such: %v", seen)
+	}
+	if fromPage, ok := seen["PASTED"]; !ok || fromPage {
+		t.Fatalf("a command passed for the page: %v", seen)
+	}
 	if out := call("log", params{"limit": 100}); strings.Contains(out, `"op":"ls"`) || !strings.Contains(out, `"op":"replace"`) {
 		t.Fatalf("log without lookups: %s", out)
 	}

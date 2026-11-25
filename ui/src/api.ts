@@ -52,6 +52,7 @@ export type LogEvent = {
   branch?: string;
   command?: string;
   process?: string;
+  from_ui?: boolean; // by the process the daemon observed
 };
 
 export type Log = {events: LogEvent[]; more: boolean; agents: string[]};

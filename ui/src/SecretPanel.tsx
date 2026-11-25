@@ -1,5 +1,6 @@
 import {useCallback, useEffect, useState} from 'react';
 import {AlertDialog} from '@astryxdesign/core/AlertDialog';
+import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {FormLayout} from '@astryxdesign/core/FormLayout';
 import {HStack} from '@astryxdesign/core/HStack';
@@ -17,7 +18,7 @@ import {Ago} from './Ago';
 import {useNotify} from './notify';
 import {useCopy} from './copy';
 import {Conflict} from './Conflicts';
-import {changes as changesOf, type Draft} from './drafts';
+import {changes as changesOf, drop, fields, keep, overtaken, shown, type as typed, type Draft, type Field} from './drafts';
 import {PasteDialog} from './PasteDialog';
 import {CurrentToken, OutcomeToken, StatusToken} from './tokens';
 import {date, opLabel, whoLabel} from './words';
@@ -52,7 +53,6 @@ export function SecretPanel({
   const retired = !!item.retired;
   const readOnly = isLocked || !!item.conflict;
 
-  const form = {status: item.status ?? '', section: item.section ?? '', note: item.note ?? '', ...draft};
   const changes = changesOf(item, draft);
   const isChanged = Object.keys(changes).length > 0;
 
@@ -75,12 +75,12 @@ export function SecretPanel({
     return () => clearTimeout(t);
   }, [load, item.updated, isLocked]);
 
-  const change = async (c: Draft, message: string) => {
+  const change = async (c: Partial<Record<Field, string>>, message: string) => {
     try {
       const r = await api.edit(item.name, c);
       done(r.message === 'nothing changed' ? 'Nothing changed.' : message);
       // What was sent is saved; anything else typed stays.
-      setDraft(d => Object.fromEntries(Object.entries(d).filter(([k]) => !(k in c))));
+      setDraft(d => drop(d, fields.filter(f => f in c)));
       await reload();
     } catch (err) {
       failed(err);
@@ -149,19 +149,35 @@ export function SecretPanel({
 
       {item.conflict && <Conflict name={item.name} isLocked={isLocked} host={host} reload={reload} fail={fail} />}
 
+      {!readOnly &&
+        overtaken(item, draft).map(f => (
+          <Banner
+            key={f}
+            status="warning"
+            title={`The ${f} was changed elsewhere`}
+            description={item[f] ? `It now says: ${item[f]}` : 'It is now empty.'}
+            endContent={
+              <HStack gap={2}>
+                <Button label="Keep mine" size="sm" onClick={() => setDraft(d => keep(item, d, f))} />
+                <Button label="Use that" size="sm" variant="ghost" onClick={() => setDraft(d => drop(d, [f]))} />
+              </HStack>
+            }
+          />
+        ))}
+
       {!item.conflict && (
         <FormLayout>
           <TextInput
             label="Status"
-            value={form.status}
-            onChange={status => setDraft(d => ({...d, status}))}
+            value={shown(item, draft, 'status')}
+            onChange={text => setDraft(d => typed(item, d, 'status', text))}
             isDisabled={readOnly}
             description="INACTIVE, REVOKED and EXPIRED stop sec from handing it out."
             autoComplete="off"
             hasSpellCheck={false}
           />
-          <TextInput label="Section" value={form.section} onChange={section => setDraft(d => ({...d, section}))} isDisabled={readOnly} autoComplete="off" />
-          <TextArea label="Note" value={form.note} onChange={note => setDraft(d => ({...d, note}))} isDisabled={readOnly} rows={3} />
+          <TextInput label="Section" value={shown(item, draft, 'section')} onChange={text => setDraft(d => typed(item, d, 'section', text))} isDisabled={readOnly} autoComplete="off" />
+          <TextArea label="Note" value={shown(item, draft, 'note')} onChange={text => setDraft(d => typed(item, d, 'note', text))} isDisabled={readOnly} rows={3} />
           {isChanged && !readOnly && (
             <HStack gap={2} hAlign="end">
               <Button label="Discard" variant="ghost" onClick={() => setDraft(() => ({}))} />
