@@ -51,7 +51,15 @@ export function SecretPanel({
 
   const saved = {status: item.status ?? '', section: item.section ?? '', note: item.note ?? ''};
   const form = {...saved, ...draft};
-  useEffect(() => setDraft({}), [item.status, item.section, item.note]);
+  // Only these are sent: the list may be older than a change made elsewhere,
+  // such as a revocation, and saving a note must not undo that.
+  const changes: Draft = {};
+  for (const k of ['status', 'section', 'note'] as const) {
+    if (draft[k] !== undefined && draft[k] !== saved[k]) {
+      changes[k] = draft[k];
+    }
+  }
+  const isChanged = Object.keys(changes).length > 0;
 
   const load = useCallback(async () => {
     try {
@@ -73,13 +81,13 @@ export function SecretPanel({
     try {
       const r = await api.edit(item.name, c);
       done(r.message === 'nothing changed' ? 'Nothing changed.' : message);
+      // What was sent is saved; anything else typed stays.
+      setDraft(d => Object.fromEntries(Object.entries(d).filter(([k]) => !(k in c))));
       await reload();
     } catch (err) {
       failed(err);
     }
   };
-
-  const isChanged = form.status !== saved.status || form.section !== saved.section || form.note !== saved.note;
 
   return (
     <VStack gap={5}>
@@ -142,7 +150,7 @@ export function SecretPanel({
             <Button
               label="Save"
               variant="primary"
-              clickAction={() => change(form, `Saved ${item.name}.`)}
+              clickAction={() => change(changes, `Saved ${item.name}.`)}
             />
           </HStack>
         )}

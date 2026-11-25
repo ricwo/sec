@@ -30,6 +30,8 @@ export function App() {
   const [ended, setEnded] = useState('');
   const [status, setStatus] = useState<Status>();
   const [items, setItems] = useState<Item[]>();
+  // Whether sec was locked when the items were fetched; undefined if unknown.
+  const [itemsLocked, setItemsLocked] = useState<boolean>();
   const [logStart, setLogStart] = useState<string>();
   const [listError, setListError] = useState('');
   const [view, setView] = useState<View>('secrets');
@@ -44,10 +46,14 @@ export function App() {
 
   const reload = useCallback(async () => {
     try {
-      const [l, s] = await Promise.all([api.list(), api.status()]);
+      // The status first: if sec is locked or unlocked in between, the next
+      // check sees a difference and fetches the list again.
+      const before = await api.status();
+      const l = await api.list(); // starts the daemon if it is not running
       setItems(l.items);
+      setItemsLocked(before.running ? before.locked : undefined);
       setLogStart(l.log_start);
-      setStatus(s);
+      setStatus(before.running ? before : await api.status());
       setListError('');
     } catch (err) {
       setListError(fail(err));
@@ -83,7 +89,6 @@ export function App() {
 
   // Notice when sec is locked or unlocked elsewhere. This check is not logged;
   // listing the secrets is, so that happens only when something changed.
-  const locked = status?.locked;
   useEffect(() => {
     if (!ready || ended) {
       return;
@@ -95,7 +100,7 @@ export function App() {
       try {
         const s = await api.status();
         setStatus(s);
-        if (locked !== undefined && s.running && s.locked !== locked) {
+        if (s.running && s.locked !== itemsLocked) {
           void reload();
         }
       } catch (err) {
@@ -103,7 +108,7 @@ export function App() {
       }
     }, statusEvery);
     return () => clearInterval(t);
-  }, [ready, ended, locked, reload, fail]);
+  }, [ready, ended, itemsLocked, reload, fail]);
 
   if (ended) {
     return (
@@ -130,6 +135,8 @@ export function App() {
   }
 
   const conflicts = status.conflicts.length;
+  // Nothing can be changed, nor copied, on the strength of a locked listing.
+  const isLocked = !status.running || status.locked || itemsLocked !== false;
   return (
     <AppShell
       height="fill"
@@ -154,11 +161,11 @@ export function App() {
       }
       banner={<Notice status={status} onStart={reload} error={listError} />}>
       {view === 'secrets' && (
-        <Secrets items={items} logStart={logStart} isLocked={status.locked} reload={reload} fail={fail} />
+        <Secrets items={items} logStart={logStart} isLocked={isLocked} reload={reload} fail={fail} />
       )}
       {view === 'log' && <AuditLog fail={fail} />}
       {view === 'conflicts' && (
-        <Conflicts names={status.conflicts} isLocked={status.locked} host={status.host} reload={reload} fail={fail} />
+        <Conflicts names={status.conflicts} isLocked={isLocked} host={status.host} reload={reload} fail={fail} />
       )}
       <SyncDialog isOpen={syncOpen} onOpenChange={setSyncOpen} status={status} reload={reload} fail={fail} />
     </AppShell>

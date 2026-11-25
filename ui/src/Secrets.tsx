@@ -34,14 +34,7 @@ type Row = Item & Record<string, unknown>;
 const day = 86_400_000;
 const unusedAfter = 90 * day;
 
-const shows = {
-  all: 'All secrets',
-  active: 'In use',
-  retired: 'Retired',
-  unused: 'Not used in 90 days',
-  conflict: 'In conflict',
-} as const;
-type Show = keyof typeof shows;
+type Show = 'all' | 'active' | 'retired' | 'unused' | 'conflict';
 
 function StatusToken({item}: {item: Item}) {
   if (item.conflict) {
@@ -85,9 +78,19 @@ export function Secrets({
     () => [...new Set(items.map(i => i.section).filter((s): s is string => !!s))].sort(),
     [items],
   );
+  // The log may be younger than 90 days; then it says less, and the page says so.
+  const logged = logStart ? Date.parse(logStart) : Date.now();
+  const isLogYoung = logged > Date.now() - unusedAfter;
+  const since = new Date(logged).toLocaleDateString();
+  const shows: Record<Show, string> = {
+    all: 'All secrets',
+    active: 'In use',
+    retired: 'Retired',
+    unused: isLogYoung ? `Not used since ${since}` : 'Not used in 90 days',
+    conflict: 'In conflict',
+  };
   const rows = useMemo(() => {
     const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-    const cutoff = Date.now() - unusedAfter;
     return items.filter(i => {
       const hay = `${i.name} ${i.section ?? ''} ${i.status ?? ''} ${i.note ?? ''}`.toLowerCase();
       if (!words.every(w => hay.includes(w)) || (section && i.section !== section)) {
@@ -99,7 +102,7 @@ export function Secrets({
         case 'retired':
           return !!i.retired;
         case 'unused':
-          return !i.retired && (!i.last_used || Date.parse(i.last_used) < cutoff);
+          return !i.retired && (!i.last_used || Date.parse(i.last_used) < Date.now() - unusedAfter);
         case 'conflict':
           return !!i.conflict;
       }
@@ -182,7 +185,7 @@ export function Secrets({
             <Timestamp value={i.last_used} />
           ) : (
             <Text type="supporting" color="secondary">
-              Never
+              Not logged
             </Text>
           ),
       });
@@ -269,7 +272,7 @@ export function Secrets({
                   options={Object.entries(shows).map(([value, label]) => ({value, label}))}
                   value={show}
                   onChange={v => setShow((v as Show | null) ?? 'all')}
-                  width={200}
+                  width={250}
                 />
               </HStack>
             </VStack>
