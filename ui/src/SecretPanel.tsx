@@ -11,21 +11,21 @@ import {StackItem} from '@astryxdesign/core/Stack';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextArea} from '@astryxdesign/core/TextArea';
 import {TextInput} from '@astryxdesign/core/TextInput';
-import {Timestamp} from '@astryxdesign/core/Timestamp';
-import {Token} from '@astryxdesign/core/Token';
 import {VStack} from '@astryxdesign/core/VStack';
 import {api, type Item, type LogEvent, type Version} from './api';
+import {Ago} from './Ago';
 import {useNotify} from './notify';
 import {useCopy} from './copy';
-import {opLabel, Outcome, whoLabel} from './AuditLog';
 import {Conflict} from './Conflicts';
+import {changes as changesOf, type Draft} from './drafts';
 import {PasteDialog} from './PasteDialog';
-import {StatusToken} from './StatusToken';
-
-type Draft = {status?: string; section?: string; note?: string};
+import {CurrentToken, OutcomeToken, StatusToken} from './tokens';
+import {date, opLabel, whoLabel} from './words';
 
 export function SecretPanel({
   item,
+  draft,
+  setDraft,
   logStart,
   isLocked,
   host,
@@ -34,6 +34,8 @@ export function SecretPanel({
   fail,
 }: {
   item: Item;
+  draft: Draft;
+  setDraft: (change: (draft: Draft) => Draft) => void;
   logStart?: string;
   isLocked: boolean;
   host: string;
@@ -41,7 +43,6 @@ export function SecretPanel({
   reload: () => Promise<void>;
   fail: (err: unknown) => string;
 }) {
-  const [draft, setDraft] = useState<Draft>({}); // only the fields typed in
   const [history, setHistory] = useState<Version[]>();
   const [events, setEvents] = useState<LogEvent[]>();
   const [replacing, setReplacing] = useState(false);
@@ -51,16 +52,8 @@ export function SecretPanel({
   const retired = !!item.retired;
   const readOnly = isLocked || !!item.conflict;
 
-  const saved = {status: item.status ?? '', section: item.section ?? '', note: item.note ?? ''};
-  const form = {...saved, ...draft};
-  // Only these are sent: the list may be older than a change made elsewhere,
-  // such as a revocation, and saving a note must not undo that.
-  const changes: Draft = {};
-  for (const k of ['status', 'section', 'note'] as const) {
-    if (draft[k] !== undefined && draft[k] !== saved[k]) {
-      changes[k] = draft[k];
-    }
-  }
+  const form = {status: item.status ?? '', section: item.section ?? '', note: item.note ?? '', ...draft};
+  const changes = changesOf(item, draft);
   const isChanged = Object.keys(changes).length > 0;
 
   const load = useCallback(async () => {
@@ -116,7 +109,7 @@ export function SecretPanel({
                 <Text type="supporting" color="secondary">
                   changed
                 </Text>
-                <Timestamp value={item.updated} />
+                <Ago time={item.updated} />
               </HStack>
             )}
           </HStack>
@@ -130,7 +123,7 @@ export function SecretPanel({
             isDisabled={isLocked || retired}
             clickAction={() => copy(item.name)}
           />
-          <Button label="Replace" style={{flex: 'none'}} isDisabled={readOnly} onClick={() => setReplacing(true)} />
+          <Button label="Replace value" style={{flex: 'none'}} isDisabled={readOnly} onClick={() => setReplacing(true)} />
           <StackItem size="fill">{null}</StackItem>
           <MoreMenu
             label="More actions"
@@ -138,17 +131,14 @@ export function SecretPanel({
             isDisabled={readOnly}
             items={[
               {
-                label: retired ? 'Put back in use' : 'Retire',
-                onClick: () =>
-                  void change(
-                    {status: retired ? 'ACTIVE' : 'INACTIVE'},
-                    retired ? `${item.name} is in use again.` : `${item.name} is retired. sec will not hand it out.`,
-                  ),
+                label: 'Mark as ACTIVE',
+                isDisabled: item.status === 'ACTIVE',
+                onClick: () => void change({status: 'ACTIVE'}, `Marked ${item.name} as ACTIVE.`),
               },
               {
-                label: 'Mark as working',
-                isDisabled: item.status === 'ACTIVE',
-                onClick: () => void change({status: 'ACTIVE'}, `${item.name} is marked as ACTIVE.`),
+                label: 'Retire (mark as INACTIVE)',
+                isDisabled: retired,
+                onClick: () => void change({status: 'INACTIVE'}, `Retired ${item.name}. sec will not hand it out.`),
               },
               {type: 'divider'},
               {label: 'Delete', variant: 'destructive', onClick: () => setDeleting(true)},
@@ -164,17 +154,17 @@ export function SecretPanel({
           <TextInput
             label="Status"
             value={form.status}
-            onChange={status => setDraft({...draft, status})}
+            onChange={status => setDraft(d => ({...d, status}))}
             isDisabled={readOnly}
             description="INACTIVE, REVOKED and EXPIRED stop sec from handing it out."
             autoComplete="off"
             hasSpellCheck={false}
           />
-          <TextInput label="Section" value={form.section} onChange={section => setDraft({...draft, section})} isDisabled={readOnly} autoComplete="off" />
-          <TextArea label="Note" value={form.note} onChange={note => setDraft({...draft, note})} isDisabled={readOnly} rows={3} />
+          <TextInput label="Section" value={form.section} onChange={section => setDraft(d => ({...d, section}))} isDisabled={readOnly} autoComplete="off" />
+          <TextArea label="Note" value={form.note} onChange={note => setDraft(d => ({...d, note}))} isDisabled={readOnly} rows={3} />
           {isChanged && !readOnly && (
             <HStack gap={2} hAlign="end">
-              <Button label="Discard" variant="ghost" onClick={() => setDraft({})} />
+              <Button label="Discard" variant="ghost" onClick={() => setDraft(() => ({}))} />
               <Button
                 label="Save"
                 variant="primary"
@@ -189,10 +179,10 @@ export function SecretPanel({
         <Heading level={3}>Uses and changes</Heading>
         {events?.length === 0 && (
           <Text color="secondary">
-            None{logStart ? ` since ${new Date(logStart).toLocaleDateString()}` : ''}.
+            None{logStart ? ` since ${date(new Date(logStart))}` : ''}.
           </Text>
         )}
-        <List edge="flush" density="compact">
+        <List edge="outset" density="compact">
           {events?.map(e => (
             <ListItem
               key={e.seq}
@@ -200,8 +190,8 @@ export function SecretPanel({
               description={e.where || e.reason || undefined}
               endContent={
                 <HStack gap={2} vAlign="center">
-                  {e.outcome !== 'ok' && <Outcome value={e.outcome} />}
-                  <Timestamp value={e.time} format="relative_short" />
+                  {e.outcome !== 'ok' && <OutcomeToken value={e.outcome} />}
+                  <Ago time={e.time} />
                 </HStack>
               }
             />
@@ -211,7 +201,7 @@ export function SecretPanel({
 
       <VStack gap={2}>
         <Heading level={3}>History</Heading>
-        <List edge="flush" density="compact">
+        <List edge="outset" density="compact">
           {history?.map(v => (
             <ListItem
               key={v.id}
@@ -221,8 +211,8 @@ export function SecretPanel({
               description={`${v.host}${v.by ? `, ${v.by}` : ''}`}
               endContent={
                 <HStack gap={2} vAlign="center">
-                  {v.head && <Token size="sm" color="green" label="current" />}
-                  <Timestamp value={v.time} format="relative_short" />
+                  {v.head && <CurrentToken />}
+                  <Ago time={v.time} />
                 </HStack>
               }
             />
@@ -254,6 +244,7 @@ export function SecretPanel({
           try {
             await api.remove(item.name);
             done(`Deleted ${item.name}.`);
+            setDraft(() => ({}));
             setDeleting(false);
             onClose();
             await reload();

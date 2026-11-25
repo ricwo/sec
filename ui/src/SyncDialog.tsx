@@ -9,8 +9,8 @@ import {HStack} from '@astryxdesign/core/HStack';
 import {Layout, LayoutContent, LayoutFooter} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {Text} from '@astryxdesign/core/Text';
-import {Timestamp} from '@astryxdesign/core/Timestamp';
 import {VStack} from '@astryxdesign/core/VStack';
+import {Ago} from './Ago';
 import {api, type Status, type SyncResult} from './api';
 
 export function SyncDialog({
@@ -39,8 +39,9 @@ export function SyncDialog({
     setError('');
     setResult(undefined);
     try {
-      setResult(await api.sync());
-      await reload();
+      const r = await api.sync();
+      await reload(); // first, so that Settle has something to show
+      setResult(r);
     } catch (err) {
       setError(fail(err));
     }
@@ -81,9 +82,9 @@ export function SyncDialog({
                 />
               ) : (
                 !result && (
-                  <List hasDividers edge="flush">
+                  <List edge="outset" density="compact">
                     {status.remotes.map(r => (
-                      <ListItem key={r.name} label={r.name} endContent={<Timestamp value={r.last_sync} />} />
+                      <ListItem key={r.name} label={r.name} endContent={<Ago time={r.last_sync} />} />
                     ))}
                   </List>
                 )

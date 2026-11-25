@@ -4,9 +4,9 @@ import {Button} from '@astryxdesign/core/Button';
 import {HStack} from '@astryxdesign/core/HStack';
 import {StackItem} from '@astryxdesign/core/Stack';
 import {Text} from '@astryxdesign/core/Text';
-import {Timestamp} from '@astryxdesign/core/Timestamp';
 import {VStack} from '@astryxdesign/core/VStack';
 import {api, type Conflict as ConflictInfo, type Version} from './api';
+import {Ago} from './Ago';
 import {useNotify} from './notify';
 
 // Conflict shows the versions of a secret that was changed on two machines
@@ -72,7 +72,7 @@ export function Conflict({
                     {h.by ? `, ${h.by}` : ''}
                   </Text>
                   <Text type="supporting">{describe(h)}</Text>
-                  <Timestamp value={h.time} />
+                  <Ago time={h.time} />
                 </VStack>
               </StackItem>
               <Button label="Keep" style={{flex: 'none'}} isDisabled={isLocked} clickAction={() => settle(conflict, h, false)} />

@@ -42,4 +42,6 @@ To remove this block, run `astryx init --remove-agents`, which removes it from t
 - Listing, history and conflict calls are logged by the daemon: call them when something changed, not on a timer. Only `status` may be polled.
 - Build with `make ui` from the repository root and commit `internal/webui/dist`.
 - Layout: `Workspace` is the one frame for both views: list and details, centred, never wider than `maxWidth`. Columns have widths for what they hold, so a large monitor shows more rows, not wider ones. Check changes at 420, 900, 1512, 2560 and 3840 pixels, with about a hundred secrets.
-- Colour is for what needs attention. Working secrets and successful requests get a dot; everything else gets a token.
+- Tags come from `tokens.tsx`: one shape, and one meaning per color (green good, blue unverified, yellow look at it, red refused, gray retired). Never show one status as a tag and another as something else.
+- Wording comes from `words.ts`, and times from `Ago` (the audit log alone shows the clock). A thing has one name: check the other view before naming it.
+- What is typed and not saved lives in `drafts.ts`, above the views. Keys go through `keys.ts`, which ignores them while a dialog is open.

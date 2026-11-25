@@ -7,75 +7,22 @@ import {Link} from '@astryxdesign/core/Link';
 import {MetadataList, MetadataListItem} from '@astryxdesign/core/MetadataList';
 import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {Selector} from '@astryxdesign/core/Selector';
-import {StatusDot} from '@astryxdesign/core/StatusDot';
+import {StackItem} from '@astryxdesign/core/Stack';
 import {Table, pixel, proportional, type TableColumn} from '@astryxdesign/core/Table';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import {Timestamp} from '@astryxdesign/core/Timestamp';
-import {Token} from '@astryxdesign/core/Token';
 import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
 import {VStack} from '@astryxdesign/core/VStack';
-import {useHotkeys, useMediaQuery} from '@astryxdesign/core/hooks';
+import {useMediaQuery} from '@astryxdesign/core/hooks';
 import {api, type Log, type LogEvent} from './api';
+import {listKeyDown, useListKeys} from './keys';
+import {OutcomeToken} from './tokens';
+import {capitalize, dayLabel, opLabel, whoLabel} from './words';
 import {onContentLine, rows as rowPlugin, showSelectedRow, step} from './table';
 import {useIsWide, Workspace} from './Workspace';
 
 type Row = LogEvent & Record<string, unknown>;
-
-const ops: Record<string, string> = {
-  get: 'read',
-  run: 'used in a command',
-  env: 'exported',
-  add: 'added',
-  replace: 'replaced',
-  edit: 'edited',
-  rm: 'deleted',
-  ls: 'listed',
-  history: 'looked at the history',
-  conflicts: 'looked at conflicts',
-  resolve: 'settled a conflict',
-  import: 'imported',
-  match: 'searched the log for a value',
-  unlock: 'unlocked',
-  lock: 'locked',
-  shutdown: 'stopped the daemon',
-};
-
-export function opLabel(e: LogEvent): string {
-  if (e.reason === 'copied in sec ui') {
-    return 'copied';
-  }
-  return ops[e.op] ?? e.op;
-}
-
-export function whoLabel(e: LogEvent): string {
-  if (e.agent) {
-    return e.agent + (e.session ? ' ' + e.session.slice(0, 8) : '') + (e.verified ? '' : '?');
-  }
-  return e.reason?.endsWith('sec ui') ? 'sec ui' : 'You or a script';
-}
-
-const outcomes: Record<string, {label: string; color: 'green' | 'red' | 'yellow'}> = {
-  ok: {label: 'ok', color: 'green'},
-  denied: {label: 'denied', color: 'red'},
-  error: {label: 'error', color: 'red'},
-  locked: {label: 'locked', color: 'yellow'},
-  not_found: {label: 'not found', color: 'yellow'},
-};
-
-export function Outcome({value}: {value: string}) {
-  const o = outcomes[value] ?? {label: value, color: 'yellow' as const};
-  return <Token size="sm" color={o.color} label={o.label} />;
-}
-
-function dayLabel(time: string): string {
-  const d = new Date(time);
-  const days = Math.round((new Date().setHours(0, 0, 0, 0) - new Date(time).setHours(0, 0, 0, 0)) / 86_400_000);
-  if (days < 2) {
-    return days === 0 ? 'Today' : 'Yesterday';
-  }
-  return d.toLocaleDateString(undefined, {weekday: 'short', day: 'numeric', month: 'short'});
-}
 
 const page = 100;
 
@@ -126,18 +73,14 @@ export function AuditLog({fail}: {fail: (err: unknown) => string}) {
       showSelectedRow();
     }
   };
-  useHotkeys([
-    {keys: 'mod+k', onPress: () => search.current?.focus(), allowInInputs: true},
-    {keys: 'down', onPress: () => move(1), isDisabled: !isWide},
-    {keys: 'up', onPress: () => move(-1), isDisabled: !isWide},
-  ]);
+  useListKeys({move, search: () => search.current?.focus()}, isWide);
 
   const columns: TableColumn<Row>[] = [
     {
       key: 'time',
       header: 'Time',
-      width: pixel(76),
-      renderCell: e => <Timestamp value={e.time} format="time" hasTooltip={false} />,
+      width: pixel(92),
+      renderCell: e => <Timestamp value={e.time} format="system_time" size="sm" hasTooltip={false} />,
     },
     {
       key: 'who',
@@ -155,7 +98,7 @@ export function AuditLog({fail}: {fail: (err: unknown) => string}) {
       width: isSmall ? proportional(1) : pixel(160),
       renderCell: e => (
         <Link size="sm" color="primary" isStandalone maxLines={1} onClick={() => setSelected(e.seq)}>
-          {opLabel(e)}
+          {capitalize(opLabel(e))}
         </Link>
       ),
     },
@@ -198,8 +141,7 @@ export function AuditLog({fail}: {fail: (err: unknown) => string}) {
     key: 'outcome',
     header: 'Result',
     width: pixel(116),
-    renderCell: e =>
-      e.outcome === 'ok' ? <StatusDot variant="success" label="ok" tooltip="ok" /> : <Outcome value={e.outcome} />,
+    renderCell: e => <OutcomeToken value={e.outcome} />,
   });
 
   return (
@@ -214,20 +156,36 @@ export function AuditLog({fail}: {fail: (err: unknown) => string}) {
             <Heading level={1}>Audit log</Heading>
           </VisuallyHidden>
           {error && <Banner status="error" title={error} />}
-          <TextInput
-            ref={search}
-            label="Secret"
-            isLabelHidden
-            type="search"
-            placeholder="Search by secret name"
-            startIcon="search"
-            value={pattern}
-            onChange={setPattern}
-            hasClear
-            width="100%"
-            autoComplete="off"
-            hasSpellCheck={false}
-          />
+          <HStack gap={3} vAlign="center">
+            <StackItem size="fill">
+              <TextInput
+                ref={search}
+                label="Search the audit log"
+                isLabelHidden
+                type="search"
+                placeholder="Search names"
+                startIcon="search"
+                value={pattern}
+                onChange={setPattern}
+                onKeyDown={listKeyDown(move)}
+                hasClear
+                hasAutoFocus
+                width="100%"
+                autoComplete="off"
+                hasSpellCheck={false}
+              />
+            </StackItem>
+            <Selector
+              label="Agent"
+              isLabelHidden
+              placeholder="Anyone"
+              options={[...(log?.agents ?? []), {value: 'none', label: 'No agent'}]}
+              value={agent}
+              onChange={setAgent}
+              hasClear
+              width={isSmall ? 130 : 180}
+            />
+          </HStack>
           <HStack gap={3} vAlign="center" wrap="wrap">
             <SegmentedControl
               label="Show"
@@ -243,17 +201,6 @@ export function AuditLog({fail}: {fail: (err: unknown) => string}) {
               <SegmentedControlItem value="30d" label="Month" />
               <SegmentedControlItem value="" label="All time" />
             </SegmentedControl>
-            <Selector
-              label="Agent"
-              isLabelHidden
-              size="sm"
-              placeholder="Anyone"
-              options={[...(log?.agents ?? []), {value: 'none', label: 'No agent'}]}
-              value={agent}
-              onChange={setAgent}
-              hasClear
-              width={160}
-            />
           </HStack>
         </VStack>
       }
@@ -293,7 +240,7 @@ export function AuditLog({fail}: {fail: (err: unknown) => string}) {
 
 function Details({event: e}: {event: LogEvent}) {
   const rows: [string, string | undefined][] = [
-    ['Reason', e.reason],
+    ['Reason', e.reason?.endsWith('sec ui') ? undefined : e.reason],
     ['Detail', e.detail],
     ['Command', e.command],
     ['Where', [e.where, e.branch && `(${e.branch})`].filter(Boolean).join(' ')],
@@ -309,10 +256,10 @@ function Details({event: e}: {event: LogEvent}) {
     <VStack gap={5}>
       <VStack gap={1}>
         <Heading level={2} wordBreak="break-word">
-          {e.key || opLabel(e)}
+          {e.key || capitalize(opLabel(e))}
         </Heading>
         <HStack gap={2} vAlign="center" wrap="wrap">
-          <Outcome value={e.outcome} />
+          <OutcomeToken value={e.outcome} />
           <Text type="supporting" color="secondary">
             {whoLabel(e)}, {opLabel(e)}
           </Text>

@@ -83,7 +83,7 @@ function PasteForm({replace, sections = [], taken = [], fail, onStored, onClose}
       void look();
       return;
     }
-    done(replace ? `${name} has a new value.` : `Added ${name}.`);
+    done(replace ? `Replaced the value of ${name}.` : `Added ${name}.`);
     onClose();
     await onStored(name);
   };

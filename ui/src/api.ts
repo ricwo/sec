@@ -1,5 +1,7 @@
 // Calls to the `sec ui` server. No call returns a secret's value.
 
+import {capitalize} from './words';
+
 export type Item = {
   name: string;
   status?: string;
@@ -127,5 +129,5 @@ export const api = {
 
 export function message(err: unknown): string {
   const text = err instanceof Error ? err.message : String(err);
-  return text.charAt(0).toUpperCase() + text.slice(1);
+  return capitalize(text);
 }

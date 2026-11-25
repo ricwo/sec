@@ -12,6 +12,7 @@ import {Text} from '@astryxdesign/core/Text';
 import {TopNav, TopNavHeading, TopNavItem} from '@astryxdesign/core/TopNav';
 import {api, ApiError, message, start, type Item, type Status} from './api';
 import {AuditLog} from './AuditLog';
+import type {Draft, Drafts} from './drafts';
 import {Secrets, type Show} from './Secrets';
 import {SyncDialog} from './SyncDialog';
 import {backdrop, contentLine} from './Workspace';
@@ -35,6 +36,11 @@ export function App() {
   const [listError, setListError] = useState('');
   const [view, setView] = useState<View>('secrets');
   const [show, setShow] = useState<Show>('all');
+  const [drafts, setDrafts] = useState<Drafts>({});
+  const setDraft = useCallback(
+    (name: string, change: (draft: Draft) => Draft) => setDrafts(d => ({...d, [name]: change(d[name] ?? {})})),
+    [],
+  );
   const [syncOpen, setSyncOpen] = useState(false);
 
   const fail = useCallback((err: unknown) => {
@@ -87,8 +93,15 @@ export function App() {
     }
   }, [ready, reload]);
 
-  // Notice when sec is locked or unlocked elsewhere. This check is not logged;
+  // Notice when sec is locked or unlocked elsewhere, or a sync there brings or
+  // settles a conflict. This check is not logged;
   // listing the secrets is, so that happens only when something changed.
+  const shownConflicts = (items ?? [])
+    .filter(i => i.conflict)
+    .map(i => i.name)
+    .sort()
+    .join(' ');
+  const triedConflicts = useRef<string>(undefined); // so that a difference is followed up once
   useEffect(() => {
     if (!ready || ended) {
       return;
@@ -100,7 +113,13 @@ export function App() {
       try {
         const s = await api.status();
         setStatus(s);
-        if (s.running && s.locked !== itemsLocked) {
+        const conflicts = [...s.conflicts].sort().join(' ');
+        if (conflicts === shownConflicts) {
+          triedConflicts.current = undefined;
+        }
+        const isNewConflict = conflicts !== shownConflicts && conflicts !== triedConflicts.current;
+        if (s.running && (s.locked !== itemsLocked || isNewConflict)) {
+          triedConflicts.current = conflicts;
           void reload();
         }
       } catch (err) {
@@ -108,7 +127,7 @@ export function App() {
       }
     }, statusEvery);
     return () => clearInterval(t);
-  }, [ready, ended, itemsLocked, reload, fail]);
+  }, [ready, ended, itemsLocked, shownConflicts, reload, fail]);
 
   if (ended) {
     return (
@@ -176,6 +195,8 @@ export function App() {
           host={status.host}
           show={show}
           setShow={setShow}
+          drafts={drafts}
+          setDraft={setDraft}
           reload={reload}
           fail={fail}
         />

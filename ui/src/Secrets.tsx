@@ -18,17 +18,20 @@ import {
 } from '@astryxdesign/core/Table';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
-import {Timestamp} from '@astryxdesign/core/Timestamp';
 import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
 import {VStack} from '@astryxdesign/core/VStack';
-import {useHotkeys, useMediaQuery} from '@astryxdesign/core/hooks';
+import {useMediaQuery} from '@astryxdesign/core/hooks';
+import {Ago} from './Ago';
 import type {Item} from './api';
 import {useCopy} from './copy';
+import {isChanged, type Draft, type Drafts} from './drafts';
+import {listKeyDown, useListKeys} from './keys';
 import {Overview, type Task} from './Overview';
 import {PasteDialog} from './PasteDialog';
 import {SecretPanel} from './SecretPanel';
-import {isUnverified, StatusToken} from './StatusToken';
 import {onContentLine, rows as rowPlugin, showSelectedRow, step} from './table';
+import {isUnverified, StatusToken, UnsavedToken} from './tokens';
+import {capitalize, date} from './words';
 import {useIsWide, Workspace} from './Workspace';
 
 type Row = Item & Record<string, unknown>;
@@ -55,6 +58,8 @@ export function Secrets({
   host,
   show,
   setShow,
+  drafts,
+  setDraft,
   reload,
   fail,
 }: {
@@ -64,6 +69,8 @@ export function Secrets({
   host: string;
   show: Show;
   setShow: (show: Show) => void;
+  drafts: Drafts;
+  setDraft: (name: string, change: (draft: Draft) => Draft) => void;
   reload: () => Promise<void>;
   fail: (err: unknown) => string;
 }) {
@@ -121,12 +128,7 @@ export function Secrets({
       showSelectedRow();
     }
   };
-  useHotkeys([
-    {keys: 'mod+k', onPress: () => search.current?.focus(), allowInInputs: true},
-    {keys: 'down', onPress: () => move(1), isDisabled: adding || !isWide},
-    {keys: 'up', onPress: () => move(-1), isDisabled: adding || !isWide},
-    {keys: 'escape', onPress: () => setSelected(undefined), isDisabled: adding || !isWide},
-  ]);
+  useListKeys({move, leave: () => setSelected(undefined), search: () => search.current?.focus()}, isWide);
 
   const columns: TableColumn<Row>[] = [
     {
@@ -135,15 +137,18 @@ export function Secrets({
       width: hasNotes ? pixel(isRoomy ? 316 : 290) : proportional(1),
       sortable: true,
       renderCell: i => (
-        <Link
-          type="code"
-          size="sm"
-          color={i.retired ? 'secondary' : 'primary'}
-          onClick={() => setSelected(i.name)}
-          isStandalone
-          maxLines={1}>
-          {i.name}
-        </Link>
+        <HStack gap={2} vAlign="center">
+          <Link
+            type="code"
+            size="sm"
+            color={i.retired ? 'secondary' : 'primary'}
+            onClick={() => setSelected(i.name)}
+            isStandalone
+            maxLines={1}>
+            {i.name}
+          </Link>
+          {isChanged(i, drafts[i.name]) && <UnsavedToken />}
+        </HStack>
       ),
     },
     {
@@ -183,10 +188,10 @@ export function Secrets({
   if (!isSmall) {
     columns.push({
       key: 'last_used',
-      header: 'Used',
-      width: pixel(92),
+      header: 'Last used',
+      width: pixel(104),
       sortable: true,
-      renderCell: i => i.last_used && <Timestamp value={i.last_used} format="relative_short" />,
+      renderCell: i => i.last_used && <Ago time={i.last_used} />,
     });
   }
   columns.push({
@@ -209,7 +214,7 @@ export function Secrets({
 
   const logged = logStart ? new Date(logStart) : new Date();
   const isLogYoung = logged.getTime() > Date.now() - unusedAfter;
-  const unusedSince = isLogYoung ? `since ${logged.toLocaleDateString()}` : 'in 90 days';
+  const unusedSince = isLogYoung ? `since ${date(logged)}` : 'in 90 days';
   const count = (s: Show) => items.filter(matches[s]).length;
   const labels: Record<Show, string> = {
     all: 'All',
@@ -230,8 +235,8 @@ export function Secrets({
 
   const tasks: Task[] = [
     {show: 'conflict' as const, label: 'Conflicts', description: 'Changed on two machines'},
-    {show: 'unverified' as const, label: 'Unverified', description: 'Nobody has said whether they work'},
-    {show: 'unused' as const, label: 'Not used', description: `Nobody asked for them ${unusedSince}`},
+    {show: 'unverified' as const, label: 'Unverified', description: 'Not marked as ACTIVE yet'},
+    {show: 'unused' as const, label: 'Not used', description: capitalize(unusedSince)},
   ]
     .map(t => ({...t, count: count(t.show), onClick: () => setShow(t.show)}))
     .filter(t => t.count > 0);
@@ -266,10 +271,8 @@ export function Secrets({
                   value={query}
                   onChange={setQuery}
                   onKeyDown={e => {
-                    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-                      e.preventDefault();
-                      move(e.key === 'ArrowDown' ? 1 : -1);
-                    } else if (e.key === 'Escape' && !query) {
+                    listKeyDown(move)(e);
+                    if (e.key === 'Escape' && !query) {
                       setSelected(undefined);
                     }
                   }}
@@ -302,7 +305,7 @@ export function Secrets({
               )}
               {show === 'unused' && (
                 <Text type="supporting" color="secondary">
-                  Nobody asked for these {unusedSince}.
+                  {capitalize(unusedSince)}
                 </Text>
               )}
             </HStack>
@@ -352,6 +355,8 @@ export function Secrets({
             <SecretPanel
               key={current.name}
               item={current}
+              draft={drafts[current.name] ?? {}}
+              setDraft={change => setDraft(current.name, change)}
               logStart={logStart}
               isLocked={isLocked}
               host={host}

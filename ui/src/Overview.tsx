@@ -4,10 +4,11 @@ import {HStack} from '@astryxdesign/core/HStack';
 import {Kbd} from '@astryxdesign/core/Kbd';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {StackItem} from '@astryxdesign/core/Stack';
-import {Timestamp} from '@astryxdesign/core/Timestamp';
 import {VStack} from '@astryxdesign/core/VStack';
 import {api, type LogEvent} from './api';
-import {opLabel, Outcome, whoLabel} from './AuditLog';
+import {Ago} from './Ago';
+import {OutcomeToken} from './tokens';
+import {capitalize, opLabel, whoLabel} from './words';
 
 export type Task = {label: string; description: string; count: number; onClick: () => void};
 
@@ -45,7 +46,7 @@ export function Overview({
           <Heading level={3} accessibilityLevel={2}>
             To look at
           </Heading>
-          <List edge="outset">
+          <List edge="outset" density="compact">
             {tasks.map(t => (
               <ListItem
                 key={t.label}
@@ -66,19 +67,19 @@ export function Overview({
       {events.length > 0 && (
         <VStack gap={2}>
           <Heading level={3} accessibilityLevel={2}>
-            Lately
+            Uses and changes
           </Heading>
           <List edge="outset" density="compact">
             {events.map(e => (
               <ListItem
                 key={e.seq}
-                label={<Text type="code" size="sm" maxLines={1}>{e.key || opLabel(e)}</Text>}
+                label={<Text type="code" size="sm" maxLines={1}>{e.key || capitalize(opLabel(e))}</Text>}
                 description={`${whoLabel(e)}, ${opLabel(e)}`}
                 onClick={e.key ? () => onOpen(e.key!) : undefined}
                 endContent={
                   <HStack gap={2} vAlign="center">
-                    {e.outcome !== 'ok' && <Outcome value={e.outcome} />}
-                    <Timestamp value={e.time} format="relative_short" />
+                    {e.outcome !== 'ok' && <OutcomeToken value={e.outcome} />}
+                    <Ago time={e.time} />
                   </HStack>
                 }
               />

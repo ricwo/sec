@@ -77,7 +77,7 @@ export function Workspace({
           padding={0}
           elevation="low"
           height="100%"
-          style={{flex: 'none', width: 'clamp(400px, 30%, 500px)', overflow: 'hidden'}}>
+          style={{flex: 'none', width: 'clamp(432px, 30%, 500px)', overflow: 'hidden'}}>
           <Layout
             height="fill"
             content={
