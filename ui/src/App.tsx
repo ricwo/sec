@@ -89,6 +89,9 @@ export function App() {
       return;
     }
     const t = setInterval(async () => {
+      if (document.hidden) {
+        return;
+      }
       try {
         const s = await api.status();
         setStatus(s);

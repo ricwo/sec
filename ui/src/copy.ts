@@ -1,17 +1,17 @@
-import {useToast} from '@astryxdesign/core/Toast';
 import {api} from './api';
+import {useNotify} from './notify';
 
 // useCopy copies a value to the clipboard. sec does it; the value never reaches
 // this page.
 export function useCopy(fail: (err: unknown) => string) {
-  const toast = useToast();
+  const {done, failed} = useNotify(fail);
   return async (name: string) => {
     try {
       const c = await api.copy(name);
       const managers = c.concealed ? '' : ' Clipboard managers may keep a copy.';
-      toast({body: `Copied ${name}. It leaves the clipboard in ${c.clear_after} seconds.${managers}`, uniqueID: 'action'});
+      done(`Copied ${name}. It leaves the clipboard in ${c.clear_after} seconds.${managers}`);
     } catch (err) {
-      toast({type: 'error', body: fail(err), uniqueID: 'action'});
+      failed(err);
     }
   };
 }

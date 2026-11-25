@@ -171,8 +171,9 @@ type exitError struct {
 
 func (e *exitError) Error() string { return e.msg }
 
-func die(err error) {
-	code := 1
+// failure returns an error's message, without "sec: ", and its exit code.
+func failure(err error) (msg string, code int) {
+	code = 1
 	var ce *client.Error
 	var ee *exitError
 	switch {
@@ -181,8 +182,13 @@ func die(err error) {
 	case errors.As(err, &ee):
 		code = ee.code
 	}
-	if msg := err.Error(); msg != "" {
-		fmt.Fprintln(os.Stderr, "sec: "+strings.TrimPrefix(msg, "sec: "))
+	return strings.TrimPrefix(err.Error(), "sec: "), code
+}
+
+func die(err error) {
+	msg, code := failure(err)
+	if msg != "" {
+		fmt.Fprintln(os.Stderr, "sec: "+msg)
 	}
 	os.Exit(code)
 }

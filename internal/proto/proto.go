@@ -2,6 +2,8 @@
 // one JSON request and one JSON response per connection on a Unix socket.
 package proto
 
+import "strings"
+
 // Request is sent by the client.
 type Request struct {
 	Op string `json:"op"`
@@ -172,4 +174,16 @@ type ImportResult struct {
 	Updated []string `json:"updated,omitempty"`
 	Same    []string `json:"same,omitempty"`
 	Differs []string `json:"differs,omitempty"`
+}
+
+// Statuses whose values are kept for the record but never handed out.
+var refused = map[string]bool{"INACTIVE": true, "REVOKED": true, "EXPIRED": true}
+
+// Refused reports whether a status forbids handing the value out. Statuses
+// are free text ("INACTIVE (401)", "revoked: leaked"); the first word decides.
+func Refused(status string) bool {
+	f := strings.FieldsFunc(strings.ToUpper(status), func(r rune) bool {
+		return !(r >= 'A' && r <= 'Z')
+	})
+	return len(f) > 0 && refused[f[0]]
 }

@@ -40,18 +40,6 @@ func init() {
 	}
 }
 
-// Statuses whose values are kept for the record but never handed out.
-var refused = map[string]bool{"INACTIVE": true, "REVOKED": true, "EXPIRED": true}
-
-// isRefused reports whether a status forbids handing the value out. Statuses
-// are free text ("INACTIVE (401)", "revoked: leaked"); the first word decides.
-func isRefused(status string) bool {
-	f := strings.FieldsFunc(strings.ToUpper(status), func(r rune) bool {
-		return !(r >= 'A' && r <= 'Z')
-	})
-	return len(f) > 0 && refused[f[0]]
-}
-
 const lockedMsg = "sec is locked. Unlock it in a terminal with `sec unlock` (an agent should ask its user to do this)"
 
 func (s *Server) status(req *proto.Request, _ *caller) *proto.Response {
@@ -303,7 +291,7 @@ func (s *Server) values(req *proto.Request, c *caller) *proto.Response {
 			if failure == nil {
 				failure = fail(proto.CodeError, "%s could not be decrypted; see `sec status`", w.name)
 			}
-		case isRefused(e.Current.Body.Status):
+		case proto.Refused(e.Current.Body.Status):
 			ev.Outcome, ev.Detail, ev.Version = audit.Denied, "status "+e.Current.Body.Status, e.Current.ID
 			if failure == nil {
 				failure = fail(proto.CodeRefused, "%s is %s, so sec will not hand it out. `sec history %s` shows what happened; `sec edit %s --status ACTIVE` re-enables it", w.name, e.Current.Body.Status, w.name, w.name)

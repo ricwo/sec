@@ -14,13 +14,15 @@ import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextArea} from '@astryxdesign/core/TextArea';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import {Timestamp} from '@astryxdesign/core/Timestamp';
-import {useToast} from '@astryxdesign/core/Toast';
 import {Token} from '@astryxdesign/core/Token';
 import {VStack} from '@astryxdesign/core/VStack';
-import {api, isRetired, type Item, type LogEvent, type Version} from './api';
+import {api, type Item, type LogEvent, type Version} from './api';
+import {useNotify} from './notify';
 import {useCopy} from './copy';
 import {opLabel, Outcome, whoLabel} from './AuditLog';
 import {PasteDialog} from './PasteDialog';
+
+type Draft = {status?: string; section?: string; note?: string};
 
 export function SecretPanel({
   item,
@@ -37,23 +39,19 @@ export function SecretPanel({
   reload: () => Promise<void>;
   fail: (err: unknown) => string;
 }) {
-  const [status, setStatus] = useState(item.status ?? '');
-  const [section, setSection] = useState(item.section ?? '');
-  const [note, setNote] = useState(item.note ?? '');
+  const [draft, setDraft] = useState<Draft>({}); // only the fields typed in
   const [history, setHistory] = useState<Version[]>();
   const [events, setEvents] = useState<LogEvent[]>();
   const [replacing, setReplacing] = useState(false);
   const [deleting, setDeleting] = useState(false);
-  const toast = useToast();
+  const {done, failed} = useNotify(fail);
   const copy = useCopy(fail);
-  const retired = isRetired(item.status);
+  const retired = !!item.retired;
   const readOnly = isLocked || !!item.conflict;
 
-  useEffect(() => {
-    setStatus(item.status ?? '');
-    setSection(item.section ?? '');
-    setNote(item.note ?? '');
-  }, [item.status, item.section, item.note]);
+  const saved = {status: item.status ?? '', section: item.section ?? '', note: item.note ?? ''};
+  const form = {...saved, ...draft};
+  useEffect(() => setDraft({}), [item.status, item.section, item.note]);
 
   const load = useCallback(async () => {
     try {
@@ -64,25 +62,24 @@ export function SecretPanel({
       setHistory(h.toReversed());
       setEvents(l.events);
     } catch (err) {
-      toast({type: 'error', body: fail(err), uniqueID: 'action'});
+      failed(err);
     }
-  }, [item.name, fail, toast]);
+  }, [item.name, failed]);
   useEffect(() => {
     void load();
   }, [load, item.updated, isLocked]);
 
-  const change = async (c: {status?: string; section?: string; note?: string}, done: string) => {
+  const change = async (c: Draft, message: string) => {
     try {
       const r = await api.edit(item.name, c);
-      toast({body: r.message === 'nothing changed' ? 'Nothing changed.' : done, uniqueID: 'action'});
+      done(r.message === 'nothing changed' ? 'Nothing changed.' : message);
       await reload();
     } catch (err) {
-      toast({type: 'error', body: fail(err), uniqueID: 'action'});
+      failed(err);
     }
   };
 
-  const isChanged =
-    status !== (item.status ?? '') || section !== (item.section ?? '') || note !== (item.note ?? '');
+  const isChanged = form.status !== saved.status || form.section !== saved.section || form.note !== saved.note;
 
   return (
     <VStack gap={5}>
@@ -130,30 +127,22 @@ export function SecretPanel({
       <FormLayout>
         <TextInput
           label="Status"
-          value={status}
-          onChange={setStatus}
+          value={form.status}
+          onChange={status => setDraft({...draft, status})}
           isDisabled={readOnly}
           description="INACTIVE, REVOKED and EXPIRED stop sec from handing it out."
           autoComplete="off"
           hasSpellCheck={false}
         />
-        <TextInput label="Section" value={section} onChange={setSection} isDisabled={readOnly} autoComplete="off" />
-        <TextArea label="Note" value={note} onChange={setNote} isDisabled={readOnly} rows={3} />
+        <TextInput label="Section" value={form.section} onChange={section => setDraft({...draft, section})} isDisabled={readOnly} autoComplete="off" />
+        <TextArea label="Note" value={form.note} onChange={note => setDraft({...draft, note})} isDisabled={readOnly} rows={3} />
         {isChanged && !readOnly && (
           <HStack gap={2} hAlign="end">
-            <Button
-              label="Discard"
-              variant="ghost"
-              onClick={() => {
-                setStatus(item.status ?? '');
-                setSection(item.section ?? '');
-                setNote(item.note ?? '');
-              }}
-            />
+            <Button label="Discard" variant="ghost" onClick={() => setDraft({})} />
             <Button
               label="Save"
               variant="primary"
-              clickAction={() => change({status, section, note}, `Saved ${item.name}.`)}
+              clickAction={() => change(form, `Saved ${item.name}.`)}
             />
           </HStack>
         )}
@@ -234,13 +223,13 @@ export function SecretPanel({
         onAction={async () => {
           try {
             await api.remove(item.name);
-            toast({body: `Deleted ${item.name}.`, uniqueID: 'action'});
+            done(`Deleted ${item.name}.`);
             setDeleting(false);
             onClose();
             await reload();
           } catch (err) {
             setDeleting(false);
-            toast({type: 'error', body: fail(err), uniqueID: 'action'});
+            failed(err);
           }
         }}
       />

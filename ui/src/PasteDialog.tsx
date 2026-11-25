@@ -9,10 +9,18 @@ import {Text} from '@astryxdesign/core/Text';
 import {TextArea} from '@astryxdesign/core/TextArea';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import {VStack} from '@astryxdesign/core/VStack';
-import {useToast} from '@astryxdesign/core/Toast';
 import {api, message, type Clip} from './api';
+import {useNotify} from './notify';
 
 const validName = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+type FormProps = {
+  replace?: string;
+  sections?: string[];
+  taken?: string[];
+  fail: (err: unknown) => string;
+  onStored: (name: string) => Promise<void>;
+};
 
 // PasteDialog stores what is on the clipboard: as a new secret, or as a new
 // value for the secret named by replace. The value goes from the clipboard to
@@ -20,58 +28,23 @@ const validName = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export function PasteDialog({
   isOpen,
   onOpenChange,
-  replace,
-  sections = [],
-  taken = [],
-  fail,
-  onStored,
-}: {
-  isOpen: boolean;
-  onOpenChange: (isOpen: boolean) => void;
-  replace?: string;
-  sections?: string[];
-  taken?: string[];
-  fail: (err: unknown) => string;
-  onStored: (name: string) => Promise<void>;
-}) {
+  ...form
+}: FormProps & {isOpen: boolean; onOpenChange: (isOpen: boolean) => void}) {
   return (
     <Dialog isOpen={isOpen} onOpenChange={onOpenChange} width={460} purpose="form">
-      {isOpen && (
-        <PasteForm
-          replace={replace}
-          sections={sections}
-          taken={taken}
-          fail={fail}
-          onStored={onStored}
-          onClose={() => onOpenChange(false)}
-        />
-      )}
+      {isOpen && <PasteForm {...form} onClose={() => onOpenChange(false)} />}
     </Dialog>
   );
 }
 
-function PasteForm({
-  replace,
-  sections,
-  taken,
-  fail,
-  onStored,
-  onClose,
-}: {
-  replace?: string;
-  sections: string[];
-  taken: string[];
-  fail: (err: unknown) => string;
-  onStored: (name: string) => Promise<void>;
-  onClose: () => void;
-}) {
+function PasteForm({replace, sections = [], taken = [], fail, onStored, onClose}: FormProps & {onClose: () => void}) {
   const [name, setName] = useState(replace ?? '');
   const [section, setSection] = useState('');
   const [note, setNote] = useState('');
   const [clip, setClip] = useState<Clip>();
   const [clipError, setClipError] = useState('');
   const [error, setError] = useState('');
-  const toast = useToast();
+  const {done} = useNotify(fail);
 
   const look = useCallback(async () => {
     try {
@@ -110,7 +83,7 @@ function PasteForm({
       void look();
       return;
     }
-    toast({body: replace ? `${name} has a new value.` : `Added ${name}.`, uniqueID: 'action'});
+    done(replace ? `${name} has a new value.` : `Added ${name}.`);
     onClose();
     await onStored(name);
   };

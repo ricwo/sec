@@ -260,16 +260,8 @@ func (s *uiServer) api(w http.ResponseWriter, r *http.Request, name string) {
 	}
 	out, err := handle(s, &req)
 	if err != nil {
-		e := uiError{strings.TrimPrefix(err.Error(), "sec: "), 1}
-		var ce *client.Error
-		var ee *exitError
-		switch {
-		case errors.As(err, &ce):
-			e.Code = ce.Code
-		case errors.As(err, &ee):
-			e.Code = ee.code
-		}
-		reply(w, http.StatusUnprocessableEntity, e)
+		msg, code := failure(err)
+		reply(w, http.StatusUnprocessableEntity, uiError{msg, code})
 		return
 	}
 	reply(w, http.StatusOK, out)

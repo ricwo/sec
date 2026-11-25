@@ -389,12 +389,12 @@ func TestRequestLimits(t *testing.T) {
 
 func TestStatusFirstWordDecides(t *testing.T) {
 	for _, s := range []string{"INACTIVE (401)", "inactive: rotated", "REVOKED", "Expired 2026"} {
-		if !isRefused(s) {
+		if !proto.Refused(s) {
 			t.Errorf("%q not refused", s)
 		}
 	}
 	for _, s := range []string{"ACTIVE", "", "UNTESTED", "PUBLIC (not INACTIVE)"} {
-		if isRefused(s) {
+		if proto.Refused(s) {
 			t.Errorf("%q refused", s)
 		}
 	}

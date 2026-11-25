@@ -9,9 +9,9 @@ import {List, ListItem} from '@astryxdesign/core/List';
 import {StackItem} from '@astryxdesign/core/Stack';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {Timestamp} from '@astryxdesign/core/Timestamp';
-import {useToast} from '@astryxdesign/core/Toast';
 import {VStack} from '@astryxdesign/core/VStack';
 import {api, type Conflict, type Version} from './api';
+import {useNotify} from './notify';
 
 export function Conflicts({
   names,
@@ -28,7 +28,7 @@ export function Conflicts({
 }) {
   const [conflicts, setConflicts] = useState<Conflict[]>();
   const [error, setError] = useState('');
-  const toast = useToast();
+  const {done, failed} = useNotify(fail);
 
   const load = useCallback(async () => {
     try {
@@ -51,12 +51,12 @@ export function Conflicts({
         c.heads.map(h => h.id),
         split,
       );
-      toast({body: r.message + '.', uniqueID: 'action'});
+      done(r.message + '.');
       await reload();
     } catch (err) {
-      toast({type: 'error', body: fail(err), uniqueID: 'action'});
+      failed(err);
+      await load(); // on success, the effect above does
     }
-    await load();
   };
 
   return (

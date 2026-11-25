@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -80,67 +79,60 @@ func uiPaste(d paths.Dirs, p *parsed) error {
 	if err != nil {
 		return err
 	}
-	if len(value) > 1<<20 {
-		return errors.New("the clipboard holds more than a secret; sec stores keys and tokens, not files")
+	if len(value) > maxValue {
+		return errValueTooLarge
 	}
-	if n := describeClip(value).Chars; n != want {
-		return fmt.Errorf("the clipboard changed: it now holds %s. Check and try again", plural(n, "character", "characters"))
+	info := describeClip(value)
+	if info.Chars != want {
+		return fmt.Errorf("the clipboard changed: it now holds %s. Check and try again", plural(info.Chars, "character", "characters"))
 	}
 	_, err = client.Do(d, &proto.Request{
 		Op: proto.OpAdd, Name: *p.str("paste"), Value: &value, Replace: p.has("replace"),
 		Note: p.str("note"), Section: p.str("section"), Status: p.str("status"), Reason: "pasted in sec ui",
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(os.Stdout).Encode(info)
 }
 
-// self runs this sec binary with args and returns its first line of output. A
-// process that is still running then (a copy waiting to clear the clipboard) is
-// left to finish.
-func (s *uiServer) self(args ...string) (string, error) {
+// clip runs `sec ui` with args, one of the modes above, and returns what it
+// reports. A process that is still running then (a copy waiting to clear the
+// clipboard) is left to finish.
+func (s *uiServer) clip(args ...string) (*clipInfo, error) {
 	exe, err := os.Executable()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	cmd := exec.CommandContext(s.ctx, exe, args...)
+	cmd := exec.CommandContext(s.ctx, exe, append([]string{"ui"}, args...)...)
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	out, err := cmd.StdoutPipe()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if err := cmd.Start(); err != nil {
-		return "", err
+		return nil, err
 	}
-	line, _ := bufio.NewReader(out).ReadString('\n')
-	if line != "" {
+	var info clipInfo
+	badReport := json.NewDecoder(out).Decode(&info)
+	if badReport == nil {
 		s.children.Add(1)
 		go func() {
 			defer s.children.Done()
 			cmd.Wait()
 		}()
-		return line, nil
+		return &info, nil
 	}
 	err = cmd.Wait()
 	var ee *exec.ExitError
 	if errors.As(err, &ee) {
 		msg := strings.TrimPrefix(strings.TrimSpace(stderr.String()), "sec: ")
-		return "", &exitError{code: ee.ExitCode(), msg: msg}
+		return nil, &exitError{code: ee.ExitCode(), msg: msg}
 	}
-	return "", err
-}
-
-func (s *uiServer) clip(args ...string) (*clipInfo, error) {
-	line, err := s.self(append([]string{"ui"}, args...)...)
-	if err != nil {
-		return nil, err
+	if err == nil {
+		err = badReport
 	}
-	var info clipInfo
-	if line == "" {
-		return nil, nil
-	}
-	if err := json.Unmarshal([]byte(line), &info); err != nil {
-		return nil, err
-	}
-	return &info, nil
+	return nil, err
 }

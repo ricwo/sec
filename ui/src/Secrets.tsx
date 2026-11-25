@@ -23,7 +23,7 @@ import {Timestamp} from '@astryxdesign/core/Timestamp';
 import {Token} from '@astryxdesign/core/Token';
 import {VStack} from '@astryxdesign/core/VStack';
 import {useHotkeys, useMediaQuery} from '@astryxdesign/core/hooks';
-import {isRetired, type Item} from './api';
+import {type Item} from './api';
 import {useCopy} from './copy';
 import {PasteDialog} from './PasteDialog';
 import {SecretPanel} from './SecretPanel';
@@ -48,7 +48,7 @@ function StatusToken({item}: {item: Item}) {
     return <Token size="sm" color="yellow" label="Conflict" />;
   }
   const isUnknown = !item.status || item.status.startsWith('(');
-  const color = isUnknown || isRetired(item.status) ? 'gray' : item.status === 'ADDED' ? 'blue' : 'green';
+  const color = isUnknown || item.retired ? 'gray' : item.status === 'ADDED' ? 'blue' : 'green';
   return <Token size="sm" color={color} label={item.status || 'None'} />;
 }
 
@@ -95,11 +95,11 @@ export function Secrets({
       }
       switch (show) {
         case 'active':
-          return !isRetired(i.status);
+          return !i.retired;
         case 'retired':
-          return isRetired(i.status);
+          return !!i.retired;
         case 'unused':
-          return !isRetired(i.status) && (!i.last_used || Date.parse(i.last_used) < cutoff);
+          return !i.retired && (!i.last_used || Date.parse(i.last_used) < cutoff);
         case 'conflict':
           return !!i.conflict;
       }
@@ -128,7 +128,7 @@ export function Secrets({
       renderCell: i => (
         <Link
           type="code"
-          color={isRetired(i.status) ? 'secondary' : 'primary'}
+          color={i.retired ? 'secondary' : 'primary'}
           onClick={() => setSelected(i.name)}
           isStandalone
           maxLines={1}>
@@ -199,7 +199,7 @@ export function Secrets({
         variant="ghost"
         size="sm"
         icon={<Icon icon="copy" />}
-        isDisabled={isLocked || isRetired(i.status)}
+        isDisabled={isLocked || !!i.retired}
         clickAction={() => copy(i.name)}
       />
     ),

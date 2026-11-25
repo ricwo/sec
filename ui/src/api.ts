@@ -7,8 +7,7 @@ export type Item = {
   note?: string;
   conflict?: boolean;
   updated?: string;
-  host?: string;
-  by?: string;
+  retired?: boolean; // sec hands its value to nobody
   last_used?: string;
 };
 
@@ -20,10 +19,8 @@ export type Version = {
   op: string;
   status?: string;
   note?: string;
-  section?: string;
   value_fp?: string;
   length?: number;
-  parents?: string[];
   head?: boolean;
 };
 
@@ -33,8 +30,6 @@ export type Status = {
   running: boolean;
   locked: boolean;
   host: string;
-  version: string;
-  expires_at?: string;
   conflicts: string[];
   problems: string[];
   remotes: {name: string; last_sync: string}[];
@@ -120,7 +115,7 @@ export const api = {
   remove: (name: string) => post('remove', {name}),
   clipboard: () => post<Clip>('clipboard'),
   copy: (name: string) => post<Clip>('copy', {name}),
-  paste: (name: string, chars: number, opts: {replace?: boolean; note?: string; section?: string; status?: string}) =>
+  paste: (name: string, chars: number, opts: {replace?: boolean; note?: string; section?: string}) =>
     post('paste', {name, chars, ...opts}),
   conflicts: () => post<Conflict[]>('conflicts'),
   resolve: (name: string, keep: string, heads: string[], split: boolean) =>
@@ -133,11 +128,4 @@ export const api = {
 export function message(err: unknown): string {
   const text = err instanceof Error ? err.message : String(err);
   return text.charAt(0).toUpperCase() + text.slice(1);
-}
-
-// isRetired mirrors the daemon's rule: the first word of the status decides
-// whether a value may be handed out.
-export function isRetired(status?: string): boolean {
-  const first = (status ?? '').toUpperCase().match(/[A-Z]+/)?.[0];
-  return first === 'INACTIVE' || first === 'REVOKED' || first === 'EXPIRED';
 }

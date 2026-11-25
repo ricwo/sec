@@ -59,8 +59,6 @@ type uiStatus struct {
 	Running   bool       `json:"running"`
 	Locked    bool       `json:"locked"`
 	Host      string     `json:"host"`
-	Version   string     `json:"version"`
-	ExpiresAt string     `json:"expires_at,omitempty"`
 	Conflicts []string   `json:"conflicts"`
 	Problems  []string   `json:"problems"`
 	Remotes   []uiRemote `json:"remotes"`
@@ -69,7 +67,7 @@ type uiStatus struct {
 // apiStatus answers the page's regular check. It never starts the daemon, so a
 // page left open does not bring back one the user stopped.
 func (s *uiServer) apiStatus(*uiRequest) (any, error) {
-	out := uiStatus{Host: hostname(), Version: secVersion(), Conflicts: []string{}, Problems: []string{}, Remotes: []uiRemote{}}
+	out := uiStatus{Host: hostname(), Conflicts: []string{}, Problems: []string{}, Remotes: []uiRemote{}}
 	rs := loadRemotes(s.dirs)
 	for _, n := range rs.names() {
 		out.Remotes = append(out.Remotes, uiRemote{n, rs.Remotes[n].LastSync})
@@ -82,10 +80,16 @@ func (s *uiServer) apiStatus(*uiRequest) (any, error) {
 		return out, nil
 	}
 	st := resp.Status
-	out.Running, out.Locked, out.ExpiresAt = true, st.Locked, st.ExpiresAt
+	out.Running, out.Locked = true, st.Locked
 	out.Conflicts = append(out.Conflicts, st.Conflicts...)
 	out.Problems = append(out.Problems, st.Problems...)
 	return out, nil
+}
+
+// ask sends the daemon a request, logged as coming from the page.
+func (s *uiServer) ask(req proto.Request) (*proto.Response, error) {
+	req.Reason = "sec ui"
+	return client.Do(s.dirs, &req)
 }
 
 type uiList struct {
@@ -95,11 +99,12 @@ type uiList struct {
 
 type uiItem struct {
 	proto.Item
+	Retired  bool   `json:"retired,omitempty"` // its status forbids handing it out
 	LastUsed string `json:"last_used,omitempty"`
 }
 
 func (s *uiServer) apiList(*uiRequest) (any, error) {
-	resp, err := client.Do(s.dirs, &proto.Request{Op: proto.OpList, Long: true, Reason: "sec ui"})
+	resp, err := s.ask(proto.Request{Op: proto.OpList, Long: true})
 	if err != nil {
 		return nil, err
 	}
@@ -116,7 +121,7 @@ func (s *uiServer) apiList(*uiRequest) (any, error) {
 		return nil, err
 	}
 	for _, it := range resp.List {
-		out.Items = append(out.Items, uiItem{it, used[it.Name]})
+		out.Items = append(out.Items, uiItem{it, proto.Refused(it.Status), used[it.Name]})
 	}
 	return out, nil
 }
@@ -131,7 +136,7 @@ func (s *uiServer) withLog(f func(*audit.Log) error) error {
 }
 
 func (s *uiServer) apiHistory(r *uiRequest) (any, error) {
-	resp, err := client.Do(s.dirs, &proto.Request{Op: proto.OpHistory, Name: r.Name, Reason: "sec ui"})
+	resp, err := s.ask(proto.Request{Op: proto.OpHistory, Name: r.Name})
 	if err != nil {
 		return nil, err
 	}
@@ -139,7 +144,7 @@ func (s *uiServer) apiHistory(r *uiRequest) (any, error) {
 }
 
 func (s *uiServer) apiEdit(r *uiRequest) (any, error) {
-	resp, err := client.Do(s.dirs, &proto.Request{Op: proto.OpEdit, Name: r.Name, Status: r.Status, Note: r.Note, Section: r.Section, Reason: "sec ui"})
+	resp, err := s.ask(proto.Request{Op: proto.OpEdit, Name: r.Name, Status: r.Status, Note: r.Note, Section: r.Section})
 	if err != nil {
 		return nil, err
 	}
@@ -148,7 +153,7 @@ func (s *uiServer) apiEdit(r *uiRequest) (any, error) {
 }
 
 func (s *uiServer) apiRemove(r *uiRequest) (any, error) {
-	if _, err := client.Do(s.dirs, &proto.Request{Op: proto.OpRemove, Name: r.Name, Note: r.Note, Reason: "sec ui"}); err != nil {
+	if _, err := s.ask(proto.Request{Op: proto.OpRemove, Name: r.Name, Note: r.Note}); err != nil {
 		return nil, err
 	}
 	say("deleted %s", sanitize(r.Name))
@@ -181,7 +186,7 @@ func (s *uiServer) apiPaste(r *uiRequest) (any, error) {
 	for _, f := range []struct {
 		name string
 		val  *string
-	}{{"note", r.Note}, {"section", r.Section}, {"status", r.Status}} {
+	}{{"note", r.Note}, {"section", r.Section}} {
 		if f.val != nil && *f.val != "" {
 			args = append(args, "--"+f.name+"="+*f.val)
 		}
@@ -194,7 +199,7 @@ func (s *uiServer) apiPaste(r *uiRequest) (any, error) {
 }
 
 func (s *uiServer) apiConflicts(*uiRequest) (any, error) {
-	resp, err := client.Do(s.dirs, &proto.Request{Op: proto.OpConflicts, Reason: "sec ui"})
+	resp, err := s.ask(proto.Request{Op: proto.OpConflicts})
 	if err != nil {
 		return nil, err
 	}
@@ -208,7 +213,7 @@ func (s *uiServer) apiResolve(r *uiRequest) (any, error) {
 	if len(r.Heads) == 0 || r.Keep == "" {
 		return nil, errors.New("choose the version to keep")
 	}
-	resp, err := client.Do(s.dirs, &proto.Request{Op: proto.OpResolve, Name: r.Name, Keep: r.Keep, Split: r.Split, Heads: r.Heads, Reason: "sec ui"})
+	resp, err := s.ask(proto.Request{Op: proto.OpResolve, Name: r.Name, Keep: r.Keep, Split: r.Split, Heads: r.Heads})
 	if err != nil {
 		return nil, err
 	}
@@ -265,15 +270,14 @@ func (s *uiServer) apiLog(r *uiRequest) (any, error) {
 		}
 		for i := len(evs) - 1; i >= 0; i-- { // newest first
 			e := evs[i]
-			where := e.Repo
-			if where == "" {
-				where = e.Cwd
-			}
 			out.Events = append(out.Events, uiEvent{
 				Seq: e.Seq, Time: e.Time, Op: e.Op, Key: e.Key, Outcome: e.Outcome, Detail: e.Detail, Reason: e.Reason,
-				Agent: e.Agent, Verified: e.Verified, Session: e.Session, Where: shortPath(where), Branch: e.Branch,
+				Agent: e.Agent, Verified: e.Verified, Session: e.Session, Where: eventPath(e), Branch: e.Branch,
 				Command: e.Parent, Process: fmt.Sprintf("pid %d %s", e.PeerPID, e.Exe),
 			})
+		}
+		if r.Exact {
+			return nil // about one secret; the page offers no choice of agents
 		}
 		agents, err := lg.Agents()
 		out.Agents = append(out.Agents, agents...)

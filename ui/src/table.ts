@@ -1,4 +1,5 @@
 import type {TablePlugin} from '@astryxdesign/core/Table';
+import {hasInteractiveAncestor} from '@astryxdesign/core/hooks';
 
 // Table cells have a smaller inset than the page's headers. This puts the first
 // and last column on the same line as the text above the table.
@@ -38,7 +39,7 @@ export function openOnClick<T extends Record<string, unknown>>(
           ...(isSelected(item) && {background: 'var(--color-background-body)'}),
         },
         onClick: e => {
-          if (!(e.target as HTMLElement).closest('button, a')) {
+          if (!hasInteractiveAncestor(e.target as Element, e.currentTarget)) {
             open(item);
           }
         },
