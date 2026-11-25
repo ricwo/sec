@@ -1,0 +1,3 @@
+# Built from ui/ by `make ui`
+internal/webui/dist/** linguist-generated -diff
+ui/package-lock.json linguist-generated

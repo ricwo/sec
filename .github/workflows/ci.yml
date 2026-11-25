@@ -23,6 +23,18 @@ jobs:
       - run: go vet ./...
       - run: go test -race ./...
 
+  # The page `sec ui` serves is committed as built; check that it is what its
+  # source builds to.
+  ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: make ui
+      - run: test -z "$(git status --porcelain)" || { git status --short; git diff --stat; exit 1; }
+
   lint:
     runs-on: ubuntu-latest
     steps:

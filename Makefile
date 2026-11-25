@@ -3,7 +3,7 @@ LDFLAGS := -s -w -X main.version=$(VERSION)
 BINDIR ?= $(HOME)/.local/bin
 PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 
-.PHONY: build test lint install dist clean
+.PHONY: build test lint install dist ui clean
 
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/sec ./cmd/sec
@@ -29,6 +29,11 @@ dist:
 		echo "dist/sec-$$os-$$arch"; \
 		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build -trimpath -ldflags "$(LDFLAGS)" -o dist/sec-$$os-$$arch ./cmd/sec || exit 1; \
 	done
+
+# Rebuild the page `sec ui` serves. The result is committed, so this is needed
+# only after changing ui/.
+ui:
+	cd ui && npm ci --ignore-scripts --no-audit --no-fund && npm run build
 
 clean:
 	rm -rf bin dist

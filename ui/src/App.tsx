@@ -1,0 +1,208 @@
+import {useCallback, useEffect, useRef, useState} from 'react';
+import {AppShell} from '@astryxdesign/core/AppShell';
+import {Badge} from '@astryxdesign/core/Badge';
+import {Banner} from '@astryxdesign/core/Banner';
+import {Button} from '@astryxdesign/core/Button';
+import {Center} from '@astryxdesign/core/Center';
+import {Code} from '@astryxdesign/core/Code';
+import {EmptyState} from '@astryxdesign/core/EmptyState';
+import {HStack} from '@astryxdesign/core/HStack';
+import {Spinner} from '@astryxdesign/core/Spinner';
+import {Text} from '@astryxdesign/core/Text';
+import {TopNav, TopNavHeading, TopNavItem} from '@astryxdesign/core/TopNav';
+import {api, ApiError, message, start, type Item, type Status} from './api';
+import {Conflicts} from './Conflicts';
+import {AuditLog} from './AuditLog';
+import {Secrets} from './Secrets';
+import {SyncDialog} from './SyncDialog';
+
+type View = 'secrets' | 'log' | 'conflicts';
+
+function viewFromHash(): View {
+  const h = location.hash.slice(1);
+  return h === 'log' || h === 'conflicts' ? h : 'secrets';
+}
+
+const statusEvery = 4000;
+
+export function App() {
+  const [ready, setReady] = useState(false);
+  const [ended, setEnded] = useState('');
+  const [status, setStatus] = useState<Status>();
+  const [items, setItems] = useState<Item[]>();
+  const [logStart, setLogStart] = useState<string>();
+  const [listError, setListError] = useState('');
+  const [view, setView] = useState<View>('secrets');
+  const [syncOpen, setSyncOpen] = useState(false);
+
+  const fail = useCallback((err: unknown) => {
+    if (err instanceof ApiError && err.ended) {
+      setEnded(message(err));
+    }
+    return message(err);
+  }, []);
+
+  const reload = useCallback(async () => {
+    try {
+      const [l, s] = await Promise.all([api.list(), api.status()]);
+      setItems(l.items);
+      setLogStart(l.log_start);
+      setStatus(s);
+      setListError('');
+    } catch (err) {
+      setListError(fail(err));
+    }
+  }, [fail]);
+
+  // StrictMode runs effects twice in development; the link's token works once.
+  const started = useRef(false);
+  useEffect(() => {
+    if (started.current) {
+      return;
+    }
+    started.current = true;
+    start()
+      .then(() => {
+        setView(viewFromHash());
+        setReady(true);
+      })
+      .catch(err => setEnded(message(err)));
+  }, []);
+
+  useEffect(() => {
+    const onHash = () => setView(viewFromHash());
+    addEventListener('hashchange', onHash);
+    return () => removeEventListener('hashchange', onHash);
+  }, []);
+
+  useEffect(() => {
+    if (ready) {
+      void reload();
+    }
+  }, [ready, reload]);
+
+  // Notice when sec is locked or unlocked elsewhere. This check is not logged;
+  // listing the secrets is, so that happens only when something changed.
+  const locked = status?.locked;
+  useEffect(() => {
+    if (!ready || ended) {
+      return;
+    }
+    const t = setInterval(async () => {
+      try {
+        const s = await api.status();
+        setStatus(s);
+        if (locked !== undefined && s.running && s.locked !== locked) {
+          void reload();
+        }
+      } catch (err) {
+        fail(err);
+      }
+    }, statusEvery);
+    return () => clearInterval(t);
+  }, [ready, ended, locked, reload, fail]);
+
+  if (ended) {
+    return (
+      <Center height="100dvh">
+        <EmptyState title="Run sec ui again" description={ended} headingLevel={1} />
+      </Center>
+    );
+  }
+  if (!ready || !status || !items) {
+    return (
+      <Center height="100dvh">
+        {listError ? (
+          <EmptyState
+            title="sec did not answer"
+            description={listError}
+            headingLevel={1}
+            actions={<Button label="Try again" onClick={() => void reload()} />}
+          />
+        ) : (
+          <Spinner size="lg" aria-label="Loading" />
+        )}
+      </Center>
+    );
+  }
+
+  const conflicts = status.conflicts.length;
+  return (
+    <AppShell
+      height="fill"
+      topNav={
+        <TopNav
+          label="Main navigation"
+          heading={<TopNavHeading heading="sec" subheading={status.host} />}
+          startContent={
+            <>
+              <TopNavItem label="Secrets" href="#secrets" isSelected={view === 'secrets'} />
+              <TopNavItem label="Audit log" href="#log" isSelected={view === 'log'} />
+              <TopNavItem label="Conflicts" href="#conflicts" isSelected={view === 'conflicts'}>
+                <HStack gap={2} vAlign="center">
+                  Conflicts
+                  {conflicts > 0 && <Badge variant="warning" label={conflicts} />}
+                </HStack>
+              </TopNavItem>
+            </>
+          }
+          endContent={<Button label="Sync" onClick={() => setSyncOpen(true)} />}
+        />
+      }
+      banner={<Notice status={status} onStart={reload} error={listError} />}>
+      {view === 'secrets' && (
+        <Secrets items={items} logStart={logStart} isLocked={status.locked} reload={reload} fail={fail} />
+      )}
+      {view === 'log' && <AuditLog fail={fail} />}
+      {view === 'conflicts' && (
+        <Conflicts names={status.conflicts} isLocked={status.locked} host={status.host} reload={reload} fail={fail} />
+      )}
+      <SyncDialog isOpen={syncOpen} onOpenChange={setSyncOpen} status={status} reload={reload} fail={fail} />
+    </AppShell>
+  );
+}
+
+function Notice({status, onStart, error}: {status: Status; onStart: () => Promise<void>; error: string}) {
+  if (!status.running) {
+    return (
+      <Banner
+        container="section"
+        status="warning"
+        title="The sec daemon is not running"
+        endContent={<Button label="Start it" size="sm" clickAction={onStart} />}
+      />
+    );
+  }
+  if (status.locked) {
+    return (
+      <Banner
+        container="section"
+        status="warning"
+        title="sec is locked"
+        description={
+          <Text color="inherit">
+            Run <Code>sec unlock</Code> in a terminal. This page notices by itself.
+          </Text>
+        }
+      />
+    );
+  }
+  if (error) {
+    return <Banner container="section" status="error" title={error} />;
+  }
+  if (status.problems.length > 0) {
+    return (
+      <Banner
+        container="section"
+        status="error"
+        title={`${status.problems.length === 1 ? 'A file' : `${status.problems.length} files`} in the store cannot be read`}
+        description={
+          <Text color="inherit">
+            Run <Code>sec status</Code> in a terminal for details.
+          </Text>
+        }
+      />
+    );
+  }
+  return null;
+}

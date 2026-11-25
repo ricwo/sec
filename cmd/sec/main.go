@@ -38,6 +38,8 @@ Use secrets (values never appear in listings or logs)
   sec env SPEC...                  print export lines, for eval "$(sec env ...)"
   get, run and env take --reason TEXT, which goes into the audit log
 
+  sec ui [--no-open]               manage secrets in a browser window (never shows values)
+
 Change secrets
   sec add NAME [--note T] [--section S] [--status S] [--replace]
                                    store a value from stdin, or a hidden prompt on a terminal
@@ -115,6 +117,7 @@ var commands = map[string]func(paths.Dirs, []string) error{
 	"recipients": cmdRecipients,
 	"rekey":      cmdRekey,
 	"log":        cmdLog,
+	"ui":         cmdUI,
 	"daemon":     cmdDaemon,
 	"service":    cmdService,
 	"path": func(d paths.Dirs, args []string) error {

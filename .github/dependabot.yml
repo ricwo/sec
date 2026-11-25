@@ -7,6 +7,13 @@ updates:
     groups:
       go:
         patterns: ["*"]
+  - package-ecosystem: npm
+    directory: /ui
+    schedule:
+      interval: monthly
+    groups:
+      ui:
+        patterns: ["*"]
   - package-ecosystem: github-actions
     directory: /
     schedule:

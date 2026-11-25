@@ -246,22 +246,29 @@ func scanEvent(rows *sql.Rows) (Event, error) {
 
 // Filter selects events. Empty fields match everything.
 type Filter struct {
-	Key     string // substring of the key name, case-insensitive
-	Agent   string // agent name, or "none" for requests without an agent
-	Session string // prefix of the session id
-	Op      string
-	Outcome string
-	ValueFP string
-	Since   time.Time
-	Seq     int64 // one row
-	Limit   int   // newest N; 0 for all
+	Key      string // substring of the key name, case-insensitive
+	KeyExact bool   // Key is a whole name
+	Agent    string // agent name, or "none" for requests without an agent
+	Session  string // prefix of the session id
+	Op       string
+	NotOps   []string // leave these out
+	Outcome  string
+	ValueFP  string
+	Since    time.Time
+	Seq      int64 // one row
+	Limit    int   // newest N; 0 for all
 }
 
 // Query returns matching events, oldest first.
 func (l *Log) Query(f Filter) ([]Event, error) {
 	var where []string
 	var args []any
-	if f.Key != "" {
+	switch {
+	case f.Key == "":
+	case f.KeyExact:
+		where = append(where, `key = ?`)
+		args = append(args, f.Key)
+	default:
 		where = append(where, `key LIKE ? ESCAPE '\'`)
 		args = append(args, "%"+likeEscape(f.Key)+"%")
 	}
@@ -280,6 +287,10 @@ func (l *Log) Query(f Filter) ([]Event, error) {
 	if f.Op != "" {
 		where = append(where, `op = ?`)
 		args = append(args, f.Op)
+	}
+	for _, op := range f.NotOps {
+		where = append(where, `op != ?`)
+		args = append(args, op)
 	}
 	if f.Outcome != "" {
 		where = append(where, `outcome = ?`)
@@ -341,6 +352,31 @@ func (l *Log) UsedKeys(since time.Time) (map[string]string, error) {
 			return nil, err
 		}
 		out[k] = t
+	}
+	return out, rows.Err()
+}
+
+// Start returns the time of the first row, empty if there is none.
+func (l *Log) Start() (string, error) {
+	var t sql.NullString
+	err := l.db.QueryRow(`SELECT MIN(time) FROM events`).Scan(&t)
+	return t.String, err
+}
+
+// Agents returns the names of the agents in the log.
+func (l *Log) Agents() ([]string, error) {
+	rows, err := l.db.Query(`SELECT DISTINCT agent FROM events WHERE agent != '' ORDER BY agent`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var a string
+		if err := rows.Scan(&a); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
 	}
 	return out, rows.Err()
 }
